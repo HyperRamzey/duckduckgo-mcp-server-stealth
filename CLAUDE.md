@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-A Model Context Protocol (MCP) server providing DuckDuckGo web search and webpage content fetching. Built with Python on the MCP Python SDK's `MCPServer` (formerly FastMCP). This is the stealth fork (`duckduckgo-mcp-server-stealth`), which adds a browser search backend (scrapling `StealthyFetcher`) as the default and tracks upstream `nickclyde/duckduckgo-mcp-server`.
+A Model Context Protocol (MCP) server providing DuckDuckGo web search. Built with Python on the MCP Python SDK's `MCPServer` (formerly FastMCP). This is the stealth fork (`duckduckgo-mcp-server-stealth`), which adds a browser search backend (scrapling `StealthyFetcher`) as the default and tracks upstream `nickclyde/duckduckgo-mcp-server`.
 
 ## Commands
 
@@ -45,32 +45,27 @@ uv run --with pip-audit pip-audit --desc
 Single-module server in `src/duckduckgo_mcp_server/server.py` with these main classes:
 
 - **`DuckDuckGoSearcher`** — Scrapes DuckDuckGo's HTML endpoint (`html.duckduckgo.com/html`) via POST requests. Parses results with BeautifulSoup. Handles SafeSearch (`kp` param) and region (`kl` param) configuration.
-- **`WebContentFetcher`** — Fetches arbitrary URLs, strips non-content elements (script, style, nav, header, footer), and returns cleaned text truncated to 8000 chars. Parsed pages are kept in an in-memory `TTLCache` so pagination does not re-download.
-- **`RateLimiter`** — Sliding-window limiter (default). `TokenBucketLimiter` is the optional burst-then-smooth strategy. `HostRateLimiter` adds a per-host fetch cap. HTTP 429 honors `Retry-After` and retries once. Cache hits skip the fetch limiter.
-- **`TTLCache`** — TTL + LRU cache used by `fetch_content`. Disabled when TTL or max entries is 0.
-- **`LinkRegistry`** — In-memory LRU map behind `ref://<id>` tokens (issue #43). Search output replaces URLs longer than `DDG_REF_URL_THRESHOLD` with tokens; `fetch_content` resolves them before the SSRF guard; `expand_link` returns the original. Shared module-level instance `links`.
+- **`RateLimiter`** — Sliding-window limiter (default). `TokenBucketLimiter` is the optional burst-then-smooth strategy. HTTP 429 honors `Retry-After` and retries once.
+- **`LinkRegistry`** — In-memory LRU map behind `ref://<id>` tokens (issue #43). Search output replaces URLs longer than `DDG_REF_URL_THRESHOLD` with tokens; `expand_link` returns the original. Shared module-level instance `links`.
 
-Three MCP tools are exposed: `search`, `fetch_content`, and `expand_link`.
+Two MCP tools are exposed: `search` and `expand_link`. The upstream `fetch_content` tool is intentionally not registered; the `WebContentFetcher` class and its helpers remain internal and are unreachable from MCP.
 
 ## Configuration
 
 Environment variables read at startup (not per-request):
 - `DDG_SAFE_SEARCH`: `STRICT` | `MODERATE` (default) | `OFF`
 - `DDG_REGION`: Region code like `us-en`, `cn-zh`, `jp-ja`, `wt-wt`
-- `DDG_ALLOW_PRIVATE_URLS`: `1`/`true` to let `fetch_content` reach loopback/private/link-local/metadata addresses (default off — SSRF guard). Also settable via `--allow-private-urls`.
 - `DDG_SEARCH_BACKEND`: `browser` (default) | `auto` | `httpx` | `curl` — backend for the search tool. `browser` drives a real stealth Chromium via scrapling's `StealthyFetcher` (core dependency; most reliable against DuckDuckGo bot detection). `auto` falls back to curl_cffi Chrome TLS impersonation when DuckDuckGo returns a fingerprint block (HTTP 202/403); `curl`/fallback need the `[curl]` extra. Also settable via `--search-backend`.
 - `DDG_ALLOWED_HOSTS` / `DDG_ALLOWED_ORIGINS`: comma-separated Host/Origin allow-lists for the HTTP transports (DNS-rebinding protection). Needed behind a reverse proxy / in Docker to avoid `421 Misdirected Request`. Also `--allowed-hosts` / `--allowed-origins`, or `--disable-dns-rebinding-protection` (`DDG_DISABLE_DNS_REBINDING_PROTECTION`).
-- `DDG_CA_CERTS`: path to a PEM CA bundle for verifying TLS on outbound requests (needed behind TLS-intercepting proxies — httpx no longer reads `SSL_CERT_FILE`). `DDG_SSL_VERIFY=0` disables verification entirely (discouraged). Also `--ca-certs` / `--no-ssl-verify`. Applies to all four client sites (httpx + curl_cffi, search + fetch).
+- `DDG_CA_CERTS`: path to a PEM CA bundle for verifying TLS on outbound requests (needed behind TLS-intercepting proxies — httpx no longer reads `SSL_CERT_FILE`). `DDG_SSL_VERIFY=0` disables verification entirely (discouraged). Also `--ca-certs` / `--no-ssl-verify`. Applies to both search client sites (httpx + curl_cffi).
 - `DDG_RATE_LIMIT_STRATEGY`: `sliding` (default) or `token_bucket`. Also `--rate-limit-strategy`.
-- `DDG_SEARCH_RPM` / `DDG_FETCH_RPM` / `DDG_FETCH_HOST_RPM`: rate-limit caps (defaults 30 / 20 / 0; the per-host cap is opt-in). Also `--search-rpm` / `--fetch-rpm` / `--fetch-host-rpm`.
-- `DDG_CACHE_TTL` / `DDG_CACHE_MAX_ENTRIES`: in-memory `fetch_content` cache (default 300s / 64 entries). `0` disables. Also `--cache-ttl` / `--cache-max-entries`.
-- `DDG_PARSE_MODE`: default `fetch_content` extractor (`text` / `main` / `markdown`). Also `--parse-mode`. Per-call `parse_mode` overrides it. Cache keys include the mode.
+- `DDG_SEARCH_RPM`: search rate-limit cap (default 30). Also `--search-rpm`.
 - `DDG_REF_URL_THRESHOLD`: result URLs longer than this are shown as `ref://` tokens (default 120, `0` disables). Also `--ref-url-threshold`.
 
 ## Testing
 
-- **Unit tests** (`test_server.py`): 128 tests using `unittest` style with `unittest.mock.patch` to mock httpx. Covers rate limiter, search parsing, content fetching errors, and configuration.
-- **E2E tests** (`test_e2e.py`): 8 tests using `pytest-asyncio` with the MCP SDK's in-memory `mcp.client.Client(server)` for MCP client/server testing.
+- **Unit tests** (`test_server.py`): 149 tests using `unittest` style with `unittest.mock.patch` to mock httpx. Covers rate limiter, search parsing, and configuration.
+- **E2E tests** (`test_e2e.py`): 4 tests using `pytest-asyncio` with the MCP SDK's in-memory `mcp.client.Client(server)` for MCP client/server testing.
 - **CI**: GitHub Actions (`.github/workflows/test.yml`) runs a `test` job (pytest on Python 3.10–3.14) and a `quality` job (`ruff check` — blocking — plus a non-blocking `pip-audit` dependency scan), all using `astral-sh/setup-uv`.
 
 ## Key Dependencies

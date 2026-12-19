@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch, MagicMock
 import unittest
 
 import httpx
+from bs4 import BeautifulSoup
 from starlette.routing import Route as StarletteRoute
 
 import duckduckgo_mcp_server.server
@@ -30,6 +31,18 @@ from duckduckgo_mcp_server.server import (
     _validate_public_url,
     _is_search_block,
     _is_blocked_search_body,
+    _is_ddg_challenge,
+    _is_spa_no_results,
+    _zero_results_page,
+    _phrase_quoted,
+    _dequote_query,
+    _serp_text,
+    _parse_search_results,
+    _parse_spa_search_results,
+    _browser_page_setup,
+    _log_search_outcome,
+    SearchChallengeError,
+    SearchBackendError,
     _resolve_ssl_verify,
     _retry_after_seconds,
     make_rate_limiter,
@@ -57,6 +70,20 @@ class DummyCtx:
 
     async def error(self, message):
         return None
+
+
+class RecordingCtx(DummyCtx):
+    """Captures what the server told the client, so log wording can be asserted."""
+
+    def __init__(self):
+        self.infos = []
+        self.errors = []
+
+    async def info(self, message):
+        self.infos.append(message)
+
+    async def error(self, message):
+        self.errors.append(message)
 
 
 class TestRateLimiter(unittest.TestCase):
@@ -209,10 +236,6 @@ class TestTokenBucketAndHostLimits(unittest.TestCase):
                 "token_bucket",
                 "--search-rpm",
                 "12",
-                "--fetch-rpm",
-                "8",
-                "--fetch-host-rpm",
-                "0",
             ],
         ), patch("duckduckgo_mcp_server.server.mcp") as mock_mcp:
             duckduckgo_mcp_server.server.main()
@@ -223,10 +246,6 @@ class TestTokenBucketAndHostLimits(unittest.TestCase):
         self.assertEqual(
             duckduckgo_mcp_server.server.searcher.rate_limiter.requests_per_minute, 12
         )
-        self.assertEqual(
-            duckduckgo_mcp_server.server.fetcher.rate_limiter.requests_per_minute, 8
-        )
-        self.assertIsNone(duckduckgo_mcp_server.server.fetcher.host_limiter)
 
 
 class TestTTLCache(unittest.TestCase):
@@ -478,6 +497,77 @@ def _make_ddg_html(results):
     return f"<html><body>{''.join(items)}</body></html>"
 
 
+# Measured on a live html.duckduckgo.com response: a query containing a double quote is
+# answered with this ~6.7 KB page. Note that it does carry one .result container, which is
+# why "no .result nodes" is not the same signal as "this page says it found nothing".
+def _make_no_results_html(query):
+    return (
+        "<html><body><div class='result'>"
+        "<div class='no-results'>No results found for " + query + ""
+        "<p>Suggestions: Check spelling. Try related keywords. Remove unsupported "
+        "punctuation.</p></div></div></body></html>"
+    )
+
+
+FIXTURES_DIR = os.path.join(os.path.dirname(__file__), "fixtures")
+
+
+def _load_fixture(name):
+    """Read a committed fixture; a missing fixture raises (never skips)."""
+    with open(os.path.join(FIXTURES_DIR, name), encoding="utf-8") as f:
+        return f.read()
+
+
+def _make_spa_ddg_html(results):
+    """Build rendered duckduckgo.com SPA result markup."""
+    items = []
+    for r in results:
+        items.append(
+            f'<article data-testid="result">'
+            f'<h2><a data-testid="result-title-a" href="{r.get("href", "https://example.com")}">{r["title"]}</a></h2>'
+            f'<div data-result="snippet">{r.get("snippet", "")}</div>'
+            f"</article>"
+        )
+    return f"<html><body>{''.join(items)}</body></html>"
+
+
+def _spa_response(html_content, status=200, url="https://duckduckgo.com/?q=x&ia=web"):
+    return MagicMock(status=status, html_content=html_content, url=url)
+
+
+class FakeBrowserSession:
+    """Stand-in for scrapling AsyncStealthySession used by browser-backend tests."""
+
+    def __init__(self, responses=None, delay=0.0):
+        self.responses = list(responses or [])
+        self.delay = delay
+        self.start_calls = 0
+        self.close_calls = 0
+        self.fetch_calls = []
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    async def start(self):
+        self.start_calls += 1
+
+    async def close(self):
+        self.close_calls += 1
+
+    async def fetch(self, url, **kwargs):
+        self.fetch_calls.append((url, kwargs))
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            item = self.responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        finally:
+            self.in_flight -= 1
+
+
 def _mock_post_response(html, status_code=200):
     """Create a mock httpx.Response for POST requests."""
     resp = MagicMock(spec=httpx.Response)
@@ -591,6 +681,120 @@ class TestDuckDuckGoSearcherParsing(unittest.TestCase):
         html = "<html><body><p>No results</p></body></html>"
         results = self._run_search(html)
         self.assertEqual(results, [])
+
+
+class TestPhraseOperatorRetry(unittest.TestCase):
+    """html.duckduckgo.com has no phrase operator; a quoted query must not read as "blocked".
+
+    Measured against the live endpoint: the same words with quotes return a 6.7 KB
+    "No results found" page, and without quotes return 10 results. The server used to
+    report both as "Successfully found 0 results".
+    """
+
+    def _run_two_page_search(self, first_html, second_html, query):
+        """Run one search whose first response is `first_html` and second is `second_html`."""
+        searcher = DuckDuckGoSearcher(backend="httpx")
+        ctx = RecordingCtx()
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(
+            side_effect=[_mock_post_response(first_html), _mock_post_response(second_html)]
+        )
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        with patch("httpx.AsyncClient", return_value=mock_client):
+            results = asyncio.run(searcher.search(query, ctx))
+        sent = [c.kwargs["data"]["q"] for c in mock_client.post.call_args_list]
+        return results, sent, ctx
+
+    def test_quoted_no_match_query_is_retried_without_quotes(self):
+        query = 'Harman PPR headphone "114.49" "12.62" absolute slope'
+        recovered = _make_ddg_html(
+            [{"title": "Headphone Test Lab", "href": "https://lab.example/x", "snippet": "PPR"}]
+        )
+        results, sent, ctx = self._run_two_page_search(
+            _make_no_results_html(query), recovered, query
+        )
+        self.assertEqual(len(sent), 2, "a recoverable no-match page must be retried once")
+        self.assertEqual(sent[0], query, "the query as the caller wrote it goes out first")
+        self.assertNotIn('"', sent[1], f"retry must drop the phrase quotes: {sent[1]}")
+        self.assertIn("114.49", sent[1], "retry must keep the words")
+        self.assertEqual([r.title for r in results], ["Headphone Test Lab"])
+        self.assertTrue(
+            any("phrase operator" in m for m in ctx.infos),
+            f"the retry must be explained to the client: {ctx.infos}",
+        )
+
+    def test_unquoted_no_match_query_is_not_retried(self):
+        query = "zzqxvjkwlmmztbq nonsense token"
+        results, sent, _ = self._run_two_page_search(
+            _make_no_results_html(query),
+            _make_ddg_html([{"title": "X", "href": "https://x.example", "snippet": "s"}]),
+            query,
+        )
+        self.assertEqual(len(sent), 1, "nothing recoverable about a quote-free zero")
+        self.assertEqual(results, [])
+
+    def test_results_page_does_not_trigger_a_second_request(self):
+        page = _make_ddg_html(
+            [{"title": "Only", "href": "https://only.example", "snippet": "s"}]
+        )
+        results, sent, _ = self._run_two_page_search(page, page, 'quoted "phrase" query')
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(results), 1)
+
+    def test_zero_results_page_detection(self):
+        self.assertTrue(_zero_results_page(_make_no_results_html("some \"query\"")))
+        self.assertFalse(_zero_results_page(_make_ddg_html([{"title": "a", "href": "https://a.example"}])))
+        self.assertFalse(_zero_results_page(""))
+
+    def test_dequote_keeps_words_and_never_fuses_them(self):
+        self.assertEqual(_dequote_query('a "b c" d'), "a b c d")
+        self.assertEqual(_dequote_query('a"b'), "a b", "quotes become spaces, not nothing")
+        self.assertEqual(_dequote_query("\u201cquoted\u201d terms"), "quoted terms")
+        self.assertEqual(_dequote_query("no  quotes   here"), "no quotes here")
+        self.assertEqual(_dequote_query(_dequote_query('x "y"')), "x y", "idempotent")
+
+    def test_phrase_quoted_covers_straight_and_curly_quotes(self):
+        self.assertTrue(_phrase_quoted('say "hi"'))
+        self.assertTrue(_phrase_quoted("say \u201chi\u201d"))
+        self.assertFalse(_phrase_quoted("say hi"))
+        self.assertFalse(_phrase_quoted("apostrophe's don't count"))
+
+    def test_serp_text_does_not_fuse_words_across_highlights(self):
+        # This is the shape the live endpoint sends: text split at every matched term.
+        node = BeautifulSoup(
+            "<div class='result__snippet'>the <b>preference</b> rating <b>falls</b>"
+            "&nbsp;sharply</div>",
+            "html.parser",
+        ).select_one(".result__snippet")
+        fused = node.get_text(strip=True)
+        self.assertIn("thepreferencerating", fused, "the old behaviour, kept honest")
+        self.assertEqual(_serp_text(node), "the preference rating falls sharply")
+
+    def test_parse_search_results_survives_a_no_results_page(self):
+        page = _make_no_results_html('"q"')
+        self.assertEqual(_parse_search_results(page, 10), [])
+
+    def test_outcome_logging_names_the_failure_mode(self):
+        async def check(html):
+            ctx = RecordingCtx()
+            await _log_search_outcome(html, [], ctx)
+            return ctx
+
+        empty = asyncio.run(check("   "))
+        self.assertTrue(empty.errors, "an empty body is an error, not a quiet zero")
+
+        no_match = asyncio.run(check(_make_no_results_html("q")))
+        self.assertTrue(
+            any("no matches" in m for m in no_match.infos) and not no_match.errors,
+            f"a genuine no-match page is not an error: {no_match.infos}{no_match.errors}",
+        )
+
+        drifted = asyncio.run(check("<html><body><section>totally new markup</section></body></html>"))
+        self.assertTrue(
+            any("markup" in m for m in drifted.errors),
+            f"SERP drift must be reported loudly: {drifted.errors}",
+        )
 
 
 class TestDuckDuckGoSearcherBackend(unittest.TestCase):
@@ -746,73 +950,374 @@ class TestDuckDuckGoSearcherBackend(unittest.TestCase):
             results = asyncio.run(searcher.search("q", DummyCtx()))
         self.assertEqual(results, [])
 
-    def test_browser_backend_fetches_results(self):
-        """Browser backend drives scrapling's StealthyFetcher, not httpx."""
+    def test_browser_backend_uses_persistent_headless_spa(self):
+        """Browser backend drives the persistent headless duckduckgo.com SPA."""
         searcher = DuckDuckGoSearcher(backend="browser")
-        html = _make_ddg_html([
+        html = _make_spa_ddg_html([
             {"title": "Browser Result", "href": "https://browser.example.com", "snippet": "Browser snippet"},
         ])
+        session = FakeBrowserSession([_spa_response(html)])
 
-        mock_async_fetch = AsyncMock(return_value=MagicMock(status=200, html_content=html))
-        mock_sf = MagicMock()
-        mock_sf.async_fetch = mock_async_fetch
-        mock_module = MagicMock()
-        mock_module.StealthyFetcher = mock_sf
-
-        with patch.dict(sys.modules, {"scrapling.fetchers.stealth_chrome": mock_module}):
-            results = asyncio.run(searcher.search("test query", DummyCtx()))
+        with patch.object(searcher, "_make_browser_session", return_value=session):
+            results = asyncio.run(searcher.search("test query", DummyCtx(), region="us-en"))
 
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].title, "Browser Result")
         self.assertEqual(results[0].link, "https://browser.example.com")
         self.assertEqual(results[0].snippet, "Browser snippet")
+        self.assertEqual(session.start_calls, 1)
 
-        # Verify async_fetch was called with the search form as query params
-        url = mock_async_fetch.call_args[0][0]
+        url, kwargs = session.fetch_calls[0]
+        self.assertIn("duckduckgo.com/?", url)
         self.assertIn("test+query", url)
-        self.assertIn("html.duckduckgo.com", url)
+        self.assertIn("kl=us-en", url)
+        self.assertIn("kp=-1", url)
+        self.assertIn("ia=web", url)
+        self.assertNotIn("html.duckduckgo.com", url)
+        self.assertIn("page_action", kwargs)
 
-    def test_browser_backend_blocked_body_returns_empty(self):
-        """A body-level block page from the browser backend yields no results."""
+    def test_browser_session_launch_options(self):
+        """Session is headless, persistent, single-attempt, muted, with spoof setup."""
+        with tempfile.TemporaryDirectory() as profile:
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_profile_dir=profile,
+                browser_timeout_ms=12345,
+                browser_query_gap_ms=0,
+            )
+            fake = MagicMock()
+            with patch(
+                "scrapling.engines._browsers._stealth.AsyncStealthySession",
+                return_value=fake,
+            ) as ctor:
+                session = searcher._make_browser_session()
+
+        self.assertIs(session, fake)
+        kwargs = ctor.call_args.kwargs
+        self.assertTrue(kwargs["headless"])
+        self.assertEqual(kwargs["user_data_dir"], profile)
+        self.assertFalse(kwargs["google_search"])
+        self.assertEqual(kwargs["timeout"], 12345)
+        self.assertEqual(kwargs["retries"], 1)
+        self.assertEqual(kwargs["extra_flags"], ["--mute-audio"])
+        self.assertIs(kwargs.get("page_setup"), _browser_page_setup)
+        self.assertNotIn("useragent", kwargs)
+        self.assertNotIn("extra_headers", kwargs)
+
+    def test_browser_session_headful_override(self):
+        """DDG_BROWSER_HEADLESS=false keeps the headful path without the headless spoof."""
+        with tempfile.TemporaryDirectory() as profile:
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_profile_dir=profile,
+                browser_headless=False,
+            )
+            with patch(
+                "scrapling.engines._browsers._stealth.AsyncStealthySession",
+                return_value=MagicMock(),
+            ) as ctor:
+                searcher._make_browser_session()
+
+        kwargs = ctor.call_args.kwargs
+        self.assertFalse(kwargs["headless"])
+        self.assertNotIn("page_setup", kwargs)
+
+    def test_browser_page_setup_installs_spoof_script(self):
+        """The headless page setup masks the WebGL renderer before navigation."""
+        page = MagicMock()
+        page.add_init_script = AsyncMock()
+        asyncio.run(_browser_page_setup(page))
+        page.add_init_script.assert_awaited_once()
+        script = page.add_init_script.call_args.kwargs.get("script", "")
+        self.assertIn("WebGLRenderingContext", script)
+        self.assertIn("37445", script)
+        self.assertIn("37446", script)
+
+        # A browser build rejecting the hook must not abort the search.
+        page.add_init_script = AsyncMock(side_effect=RuntimeError("unsupported"))
+        asyncio.run(_browser_page_setup(page))
+
+    def test_browser_backend_challenge_raises_and_cools_down(self):
+        """A DDG anomaly page is an explicit error and trips the cooldown."""
+        searcher = DuckDuckGoSearcher(
+            backend="browser", challenge_cooldown_base=60, challenge_cooldown_max=120
+        )
+        session = FakeBrowserSession([
+            _spa_response(_load_fixture("ddg_spa_challenge.html"), status=200),
+        ])
+
+        async def run():
+            with patch.object(searcher, "_make_browser_session", return_value=session):
+                with self.assertRaises(SearchChallengeError) as first:
+                    await searcher.search("test query", DummyCtx())
+                self.assertIn("cooling down", str(first.exception))
+                self.assertNotIn("No results were found", str(first.exception))
+                self.assertEqual(len(session.fetch_calls), 1)
+
+                # Second attempt while cooling down must not touch the browser.
+                with self.assertRaises(SearchChallengeError) as second:
+                    await searcher.search("another query", DummyCtx())
+                self.assertIn("cooling down", str(second.exception))
+                self.assertEqual(len(session.fetch_calls), 1)
+
+        asyncio.run(run())
+
+    def test_browser_backend_blocked_status_raises_challenge(self):
+        """HTTP 202 from the browser backend is a challenge, not empty results."""
         searcher = DuckDuckGoSearcher(backend="browser")
-        mock_async_fetch = AsyncMock(
-            return_value=MagicMock(
-                status=200,
-                html_content="<html><body>Sorry... your search was blocked</body></html>",
+        session = FakeBrowserSession([
+            _spa_response("<html><body>anomaly</body></html>", status=202),
+        ])
+        with patch.object(searcher, "_make_browser_session", return_value=session):
+            with self.assertRaises(SearchChallengeError):
+                asyncio.run(searcher.search("test query", DummyCtx()))
+
+    def test_browser_backend_blocked_body_raises_challenge(self):
+        """A body-level block page from the browser backend is a challenge."""
+        searcher = DuckDuckGoSearcher(backend="browser")
+        session = FakeBrowserSession([
+            _spa_response("<html><body>Sorry... your search was blocked</body></html>", status=200),
+        ])
+        with patch.object(searcher, "_make_browser_session", return_value=session):
+            with self.assertRaises(SearchChallengeError):
+                asyncio.run(searcher.search("test query", DummyCtx()))
+
+    def test_challenge_backoff_doubles_caps_and_resets_on_success(self):
+        searcher = DuckDuckGoSearcher(
+            backend="browser",
+            challenge_cooldown_base=10.0,
+            challenge_cooldown_max=30.0,
+            browser_query_gap_ms=0,
+        )
+        success_html = _make_spa_ddg_html([
+            {"title": "Recovered", "href": "https://recovered.example", "snippet": "ok"},
+        ])
+        challenge_html = _load_fixture("ddg_spa_challenge.html")
+        session = FakeBrowserSession([
+            _spa_response(challenge_html, status=200),
+            _spa_response(challenge_html, status=200),
+            _spa_response(challenge_html, status=200),
+            _spa_response(success_html, status=200),
+        ])
+
+        async def run():
+            with patch.object(searcher, "_make_browser_session", return_value=session):
+                for expected_strikes, expected_cooldown in ((1, 10), (2, 20), (3, 30)):
+                    searcher._challenge_until = 0.0
+                    with self.assertRaises(SearchChallengeError):
+                        await searcher.search("challenge", DummyCtx())
+                    self.assertEqual(searcher._challenge_strikes, expected_strikes)
+                    remaining = searcher._challenge_retry_after()
+                    self.assertGreater(remaining, expected_cooldown - 2.0)
+                    self.assertLessEqual(remaining, expected_cooldown + 0.5)
+
+                searcher._challenge_until = 0.0
+                results = await searcher.search("success", DummyCtx())
+                self.assertEqual(results[0].title, "Recovered")
+                self.assertEqual(searcher._challenge_strikes, 0)
+                self.assertEqual(searcher._challenge_until, 0.0)
+
+        asyncio.run(run())
+
+    def test_browser_backend_reuses_session_and_serializes(self):
+        searcher = DuckDuckGoSearcher(backend="browser", browser_query_gap_ms=0)
+        html = _make_spa_ddg_html([
+            {"title": "Shared", "href": "https://shared.example", "snippet": "s"},
+        ])
+        session = FakeBrowserSession(
+            [_spa_response(html), _spa_response(html)], delay=0.05
+        )
+
+        async def run():
+            with patch.object(searcher, "_make_browser_session", return_value=session):
+                first, second = await asyncio.gather(
+                    searcher.search("one", DummyCtx()),
+                    searcher.search("two", DummyCtx()),
+                )
+            await searcher.aclose()
+            return first, second
+
+        first, second = asyncio.run(run())
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(session.start_calls, 1)
+        self.assertEqual(len(session.fetch_calls), 2)
+        self.assertEqual(session.max_in_flight, 1)
+
+    def test_browser_session_closes_after_idle_timeout(self):
+        """An unused browser session is closed after the idle timeout."""
+        searcher = DuckDuckGoSearcher(
+            backend="browser", browser_query_gap_ms=0, browser_idle_timeout_s=0.15
+        )
+        html = _make_spa_ddg_html([
+            {"title": "Idle", "href": "https://idle.example", "snippet": "s"},
+        ])
+        session = FakeBrowserSession([_spa_response(html)])
+
+        async def run():
+            with patch.object(searcher, "_make_browser_session", return_value=session):
+                results = await searcher.search("idle query", DummyCtx())
+            self.assertEqual(len(results), 1)
+            self.assertEqual(session.close_calls, 0)
+            deadline = time.monotonic() + 2.0
+            while session.close_calls == 0 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+
+        asyncio.run(run())
+        self.assertEqual(session.close_calls, 1)
+        self.assertIsNone(searcher._browser_session)
+        self.assertIsNone(searcher._browser_idle_task)
+
+    def test_new_search_cancels_pending_idle_close(self):
+        """A new search cancels the previous idle timer and keeps one session."""
+        searcher = DuckDuckGoSearcher(
+            backend="browser", browser_query_gap_ms=0, browser_idle_timeout_s=10.0
+        )
+        html = _make_spa_ddg_html([
+            {"title": "Busy", "href": "https://busy.example", "snippet": "s"},
+        ])
+        session = FakeBrowserSession([_spa_response(html), _spa_response(html)])
+
+        async def run():
+            with patch.object(searcher, "_make_browser_session", return_value=session):
+                await searcher.search("one", DummyCtx())
+                first_timer = searcher._browser_idle_task
+                self.assertIsNotNone(first_timer)
+                await searcher.search("two", DummyCtx())
+                self.assertIsNot(first_timer, searcher._browser_idle_task)
+                await asyncio.sleep(0)
+                self.assertTrue(first_timer.done())
+                self.assertTrue(first_timer.cancelled())
+                self.assertEqual(session.start_calls, 1)
+                self.assertEqual(session.close_calls, 0)
+                await searcher.aclose()
+
+        asyncio.run(run())
+        self.assertEqual(session.close_calls, 1)
+        self.assertIsNone(searcher._browser_idle_task)
+
+    def test_browser_backend_falls_back_to_homepage_on_soft_miss(self):
+        searcher = DuckDuckGoSearcher(backend="browser", browser_query_gap_ms=0)
+        success_html = _make_spa_ddg_html([
+            {"title": "From Homepage", "href": "https://home.example", "snippet": "ok"},
+        ])
+        session = FakeBrowserSession([
+            _spa_response("<html><body>still loading</body></html>", status=200),
+            _spa_response(success_html, status=200),
+        ])
+
+        with patch.object(searcher, "_make_browser_session", return_value=session):
+            results = asyncio.run(searcher.search("test query", DummyCtx()))
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(session.fetch_calls), 2)
+        self.assertIn("duckduckgo.com/?", session.fetch_calls[0][0])
+        self.assertTrue(session.fetch_calls[1][0].startswith("https://duckduckgo.com/"))
+
+    def test_browser_backend_launch_failure_is_actionable(self):
+        searcher = DuckDuckGoSearcher(backend="browser")
+        session = FakeBrowserSession()
+        session.start = AsyncMock(
+            side_effect=RuntimeError(
+                "Executable doesn't exist at /cache/chromium-1248/chrome-linux64/chrome"
             )
         )
-        mock_sf = MagicMock()
-        mock_sf.async_fetch = mock_async_fetch
-        mock_module = MagicMock()
-        mock_module.StealthyFetcher = mock_sf
+        session.close = AsyncMock()
 
-        with patch.dict(sys.modules, {"scrapling.fetchers.stealth_chrome": mock_module}):
-            results = asyncio.run(searcher.search("test query", DummyCtx()))
+        with patch.object(searcher, "_make_browser_session", return_value=session):
+            with self.assertRaises(SearchBackendError) as ctx:
+                asyncio.run(searcher.search("test query", DummyCtx()))
 
-        self.assertEqual(results, [])
+        message = str(ctx.exception)
+        self.assertIn("Executable doesn't exist", message)
+        self.assertIn("patchright install chromium", message)
+        session.close.assert_awaited()
 
-    def test_browser_backend_blocked_status_returns_empty(self):
-        """A 202 fingerprint block from the browser backend yields no results."""
+    def test_browser_backend_missing_scrapling_raises_backend_error(self):
+        """Browser backend with scrapling absent surfaces an error, not no-results."""
         searcher = DuckDuckGoSearcher(backend="browser")
-        mock_async_fetch = AsyncMock(
-            return_value=MagicMock(status=202, html_content="<html><body>empty</body></html>")
+        with patch.dict(
+            sys.modules,
+            {
+                "scrapling": None,
+                "scrapling.engines": None,
+                "scrapling.engines._browsers": None,
+                "scrapling.engines._browsers._stealth": None,
+            },
+        ):
+            with self.assertRaises(SearchBackendError):
+                asyncio.run(searcher.search("test query", DummyCtx()))
+
+    def test_aclose_closes_browser_session(self):
+        searcher = DuckDuckGoSearcher(backend="browser")
+        html = _make_spa_ddg_html([
+            {"title": "Close Me", "href": "https://close.example", "snippet": "s"},
+        ])
+        session = FakeBrowserSession([_spa_response(html)])
+
+        async def run():
+            with patch.object(searcher, "_make_browser_session", return_value=session):
+                await searcher.search("test query", DummyCtx())
+            await searcher.aclose()
+
+        asyncio.run(run())
+        self.assertEqual(session.close_calls, 1)
+        self.assertIsNone(searcher._browser_session)
+        self.assertIsNone(searcher._browser_idle_task)
+
+
+class TestSpaParsingAndChallengeDetection(unittest.TestCase):
+    """Rendered SPA fixtures gate parsing and DDG anomaly classification."""
+
+    def test_parse_spa_results_fixture(self):
+        html = _load_fixture("ddg_spa_results.html")
+        results = _parse_spa_search_results(html, 10)
+        self.assertEqual(len(results), 2, "the y.js ad row must be skipped")
+        self.assertEqual(results[0].title, "Python Asyncio Tutorial")
+        self.assertEqual(results[0].link, "https://docs.python.org/3/howto/asyncio.html")
+        self.assertEqual(
+            results[0].snippet,
+            "The asyncio library provides a framework for writing concurrent code.",
         )
-        mock_sf = MagicMock()
-        mock_sf.async_fetch = mock_async_fetch
-        mock_module = MagicMock()
-        mock_module.StealthyFetcher = mock_sf
+        self.assertEqual(
+            results[1].link, "https://realpython.com/async-io-python/?ref=ddg&x=1"
+        )
+        self.assertEqual(results[1].position, 2)
 
-        with patch.dict(sys.modules, {"scrapling.fetchers.stealth_chrome": mock_module}):
-            results = asyncio.run(searcher.search("test query", DummyCtx()))
+    def test_parse_spa_results_respects_max_results(self):
+        html = _load_fixture("ddg_spa_results.html")
+        self.assertEqual(len(_parse_spa_search_results(html, 1)), 1)
+        self.assertEqual(_parse_spa_search_results(html, 0), [])
 
-        self.assertEqual(results, [])
+    def test_challenge_fixture_is_detected(self):
+        html = _load_fixture("ddg_spa_challenge.html")
+        self.assertTrue(_is_ddg_challenge(200, html))
+        self.assertTrue(_is_ddg_challenge(202, "<html></html>"))
+        self.assertTrue(_is_ddg_challenge(403, ""))
+        self.assertTrue(_is_ddg_challenge(418, ""))
+        self.assertTrue(
+            _is_ddg_challenge(200, "<html>ok</html>", "https://duckduckgo.com/static-pages/home-error/418.html")
+        )
+        self.assertTrue(_is_ddg_challenge(200, "<p>Unfortunately, bots use DuckDuckGo too.</p>"))
+        self.assertTrue(_is_ddg_challenge(200, "<p>Select all squares containing a duck</p>"))
 
-    def test_browser_backend_missing_scrapling_returns_empty(self):
-        """Browser backend with scrapling absent logs a hint and yields no results."""
-        searcher = DuckDuckGoSearcher(backend="browser")
-        with patch.dict(sys.modules, {"scrapling": None, "scrapling.fetchers": None}):
-            results = asyncio.run(searcher.search("test query", DummyCtx()))
-        self.assertEqual(results, [])
+    def test_normal_fixture_is_not_challenged(self):
+        html = _load_fixture("ddg_spa_results.html")
+        self.assertFalse(_is_ddg_challenge(200, html, "https://duckduckgo.com/?q=test&ia=web"))
+        self.assertFalse(_is_spa_no_results(html))
+
+    def test_anomaly_css_class_is_not_a_challenge(self):
+        """Normal SPA bundles include .anomaly-modal__modal CSS; that is not a CAPTCHA."""
+        html = (
+            "<html><head><style>.anomaly-modal__modal { color: #e8e8e8; }</style></head>"
+            "<body><article data-testid=\"result\">ok</article></body></html>"
+        )
+        self.assertFalse(_is_ddg_challenge(200, html, "https://duckduckgo.com/?q=test&ia=web"))
+
+    def test_no_results_fixture(self):
+        html = _load_fixture("ddg_spa_no_results.html")
+        self.assertTrue(_is_spa_no_results(html))
+        self.assertEqual(_parse_spa_search_results(html, 10), [])
 
 
 class TestIsBlockedSearchBody(unittest.TestCase):
@@ -1163,14 +1668,6 @@ class TestParseModes(unittest.TestCase):
         self.assertIn("parse=main", main)
         self.assertIn("cache=hit", again)
 
-    def test_main_parses_parse_mode_flag(self):
-        with patch.object(sys, "argv", ["duckduckgo-mcp-server", "--parse-mode", "markdown"]), \
-             patch("duckduckgo_mcp_server.server.mcp") as mock_mcp:
-            duckduckgo_mcp_server.server.main()
-            mock_mcp.run.assert_called_once()
-        self.assertEqual(duckduckgo_mcp_server.server.fetcher.default_parse_mode, "markdown")
-
-
 def _patch_backend_client(backend, *, get_return_value=None, get_side_effect=None):
     """Return a context manager that patches the HTTP client for the given backend.
 
@@ -1443,7 +1940,7 @@ class TestSSRFGuard(unittest.TestCase):
         fetcher = WebContentFetcher()
         result = asyncio.run(fetcher.fetch_and_parse("http://127.0.0.1:9/", DummyCtx()))
         self.assertIn("Refusing to fetch", result)
-        self.assertIn("DDG_ALLOW_PRIVATE_URLS", result)
+        self.assertIn("allow_private_urls=True", result)
 
     def test_fetch_content_blocks_metadata_by_default(self):
         fetcher = WebContentFetcher()
@@ -1495,35 +1992,6 @@ def _setup_mock_mcp_for_http(mock_mcp):
 
 
 class TestMainCliArgs(unittest.TestCase):
-    def test_main_parses_fetch_backend_flag(self):
-        with patch.object(sys, "argv", ["duckduckgo-mcp-server", "--fetch-backend", "auto"]), \
-             patch("duckduckgo_mcp_server.server.mcp") as mock_mcp:
-            duckduckgo_mcp_server.server.main()
-            mock_mcp.run.assert_called_once()
-        self.assertEqual(duckduckgo_mcp_server.server.fetcher.default_backend, "auto")
-
-    def test_main_defaults_to_httpx(self):
-        with patch.object(sys, "argv", ["duckduckgo-mcp-server"]), \
-             patch("duckduckgo_mcp_server.server.mcp") as mock_mcp:
-            duckduckgo_mcp_server.server.main()
-            mock_mcp.run.assert_called_once()
-        self.assertEqual(duckduckgo_mcp_server.server.fetcher.default_backend, "httpx")
-
-    def test_main_parses_cache_flags(self):
-        with patch.object(
-            sys, "argv", ["duckduckgo-mcp-server", "--cache-ttl", "0", "--cache-max-entries", "3"]
-        ), patch("duckduckgo_mcp_server.server.mcp") as mock_mcp:
-            duckduckgo_mcp_server.server.main()
-            mock_mcp.run.assert_called_once()
-        self.assertFalse(duckduckgo_mcp_server.server.fetcher.cache.enabled)
-        self.assertEqual(duckduckgo_mcp_server.server.fetcher.cache.max_entries, 3)
-
-    def test_main_rejects_negative_cache_ttl(self):
-        with patch.object(sys, "argv", ["duckduckgo-mcp-server", "--cache-ttl", "-1"]), \
-             patch("duckduckgo_mcp_server.server.mcp"):
-            with self.assertRaises(SystemExit):
-                duckduckgo_mcp_server.server.main()
-
     def test_main_parses_search_backend_flag(self):
         with patch.object(sys, "argv", ["duckduckgo-mcp-server", "--search-backend", "curl"]), \
              patch("duckduckgo_mcp_server.server.mcp") as mock_mcp:
@@ -1627,11 +2095,11 @@ class TestMainCliArgs(unittest.TestCase):
             self.assertTrue(any("POST" in r.methods for r in matching))
 
     def test_main_lifespan_selection(self):
-        for transports, expected_lifespan_name in [
-            (["sse"], "sse_lifespan"),
-            (["streamable-http"], "http_lifespan"),
-            (["sse", "streamable-http"], "combined"),
-        ]:
+        for transports in (
+            ["sse"],
+            ["streamable-http"],
+            ["sse", "streamable-http"],
+        ):
             with self.subTest(transports=transports):
                 argv = ["duckduckgo-mcp-server", "--transport"] + transports
                 with patch.object(sys, "argv", argv), \
@@ -1641,15 +2109,48 @@ class TestMainCliArgs(unittest.TestCase):
                     duckduckgo_mcp_server.server.main()
                     app = mock_uvicorn_run.call_args[0][0]
                     lifespan = app.router.lifespan_context
-                    if expected_lifespan_name == "combined":
-                        self.assertIsNot(lifespan, sse_app.router.lifespan_context)
-                        self.assertIsNot(lifespan, http_app.router.lifespan_context)
-                    else:
-                        self.assertEqual(
-                            lifespan._mock_name,
-                            expected_lifespan_name,
-                            f"Wrong lifespan for {transports}",
-                        )
+                    # Every transport selection is wrapped so browser cleanup runs
+                    # on shutdown; the wrapper is never one of the raw SDK/mock
+                    # lifespans.
+                    self.assertTrue(callable(lifespan))
+                    self.assertIsNot(lifespan, sse_app.router.lifespan_context)
+                    self.assertIsNot(lifespan, http_app.router.lifespan_context)
+
+    def test_main_lifespan_closes_browser_on_shutdown(self):
+        from contextlib import asynccontextmanager
+
+        events = []
+
+        @asynccontextmanager
+        async def fake_lifespan(app):
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+        argv = ["duckduckgo-mcp-server", "--transport", "streamable-http"]
+        with patch.object(sys, "argv", argv), \
+             patch("duckduckgo_mcp_server.server.mcp") as mock_mcp, \
+             patch("uvicorn.run") as mock_uvicorn_run, \
+             patch.object(
+                 duckduckgo_mcp_server.server.searcher,
+                 "aclose",
+                 new=AsyncMock(),
+             ) as mock_aclose:
+            _sse_app, http_app = _setup_mock_mcp_for_http(mock_mcp)
+            http_app.router.lifespan_context = fake_lifespan
+            duckduckgo_mcp_server.server.main()
+            app = mock_uvicorn_run.call_args[0][0]
+
+            async def run():
+                async with app.router.lifespan_context(app):
+                    events.append("body")
+
+            asyncio.run(run())
+
+        self.assertEqual(events, ["enter", "body", "exit"])
+        mock_aclose.assert_awaited_once()
 
     def test_main_stdio_rejects_host_port(self):
         for bad_arg in (
@@ -1775,7 +2276,6 @@ class TestSSLVerifyConfig(unittest.TestCase):
                  patch("duckduckgo_mcp_server.server.mcp") as mock_mcp:
                 duckduckgo_mcp_server.server.main()
                 mock_mcp.run.assert_called_once()
-            self.assertEqual(duckduckgo_mcp_server.server.fetcher.ssl_verify, ca_file.name)
             self.assertEqual(duckduckgo_mcp_server.server.searcher.ssl_verify, ca_file.name)
 
     def test_main_parses_no_ssl_verify_flag(self):
@@ -1784,7 +2284,6 @@ class TestSSLVerifyConfig(unittest.TestCase):
              patch("duckduckgo_mcp_server.server.mcp") as mock_mcp:
             duckduckgo_mcp_server.server.main()
             mock_mcp.run.assert_called_once()
-        self.assertIs(duckduckgo_mcp_server.server.fetcher.ssl_verify, False)
         self.assertIs(duckduckgo_mcp_server.server.searcher.ssl_verify, False)
 
     def test_main_rejects_missing_ca_certs_path(self):

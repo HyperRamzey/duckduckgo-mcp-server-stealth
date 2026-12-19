@@ -3,9 +3,9 @@
 [![GitHub version](https://img.shields.io/github/v/tag/HyperRamzey/duckduckgo-mcp-server-stealth?label=version)](https://github.com/HyperRamzey/duckduckgo-mcp-server-stealth)
 [![License: MIT](https://img.shields.io/github/license/HyperRamzey/duckduckgo-mcp-server-stealth)](https://github.com/HyperRamzey/duckduckgo-mcp-server-stealth)
 
-A Model Context Protocol (MCP) server that provides web search capabilities through DuckDuckGo, with additional features for content fetching and parsing, plus **browser-based search** that bypasses DuckDuckGo's bot detection.
+A Model Context Protocol (MCP) server that provides web search through DuckDuckGo, with **browser-based search** that bypasses DuckDuckGo's bot detection and `ref://` link expansion.
 
-This is a fork of [nickclyde/duckduckgo-mcp-server](https://github.com/nickclyde/duckduckgo-mcp-server) with a reliable browser-based search backend (scrapling StealthyFetcher — a real stealth Chromium). All upstream backends (`httpx`, `curl`, `auto`) and features (rate limiting, caching, `ref://` link shortening, `parse_mode` extractors, SSRF guard, TLS/proxy support) are retained; the fork additionally ships `--search-backend browser` as the **default** and targets the MCP SDK 2.x API.
+This is a fork of [nickclyde/duckduckgo-mcp-server](https://github.com/nickclyde/duckduckgo-mcp-server) with a reliable browser-based search backend (scrapling StealthyFetcher — a real stealth Chromium). The fork exposes only the `search` and `expand_link` tools: upstream's `fetch_content` tool is intentionally removed and is not registered. Upstream search backends (`httpx`, `curl`, `auto`), rate limiting, `ref://` link shortening, and TLS/proxy support are retained; the fork ships `--search-backend browser` as the **default** and targets the MCP SDK 2.x API.
 
 ## Quick Start
 
@@ -18,9 +18,8 @@ duckduckgo-mcp-server --search-backend browser
 ## Features
 
 - **Web Search**: Search DuckDuckGo with advanced rate limiting and result formatting
-- **Content Fetching**: Retrieve and parse webpage content with intelligent text extraction
-- **Long URL Shortening**: Over-long result URLs become short `ref://` tokens that `fetch_content` accepts directly, saving context
-- **Rate Limiting**: Built-in protection against rate limits for both search and content fetching
+- **Long URL Shortening**: Over-long result URLs become short `ref://` tokens that `expand_link` resolves, saving context
+- **Rate Limiting**: Built-in protection against DuckDuckGo rate limits
 - **Error Handling**: Comprehensive error handling and logging
 - **LLM-Friendly Output**: Results formatted specifically for large language model consumption
 
@@ -93,11 +92,6 @@ Add the following configuration:
 - `DDG_CA_CERTS`: Path to a PEM CA bundle used to verify TLS certificates on outbound requests (optional). Needed behind TLS-intercepting proxies — see [Running behind a TLS-intercepting proxy](#running-behind-a-tls-intercepting-proxy).
 - `DDG_RATE_LIMIT_STRATEGY`: `sliding` (default, historical 60s window) or `token_bucket` (burst, then smooth).
 - `DDG_SEARCH_RPM`: Search requests per minute (default: `30`).
-- `DDG_FETCH_RPM`: Global `fetch_content` requests per minute (default: `20`).
-- `DDG_FETCH_HOST_RPM`: Optional per-host fetch cap (default: `0`, off). Set a positive number to enable.
-- `DDG_CACHE_TTL`: Seconds to keep a parsed page in the in-memory `fetch_content` cache (default: `300`). Paginated reads of the same URL reuse one download. Set `0` to disable.
-- `DDG_CACHE_MAX_ENTRIES`: Maximum pages kept in that cache (default: `64`). Least-recently-used eviction. Set `0` to disable.
-- `DDG_PARSE_MODE`: Default `fetch_content` extractor (`text`, `main`, or `markdown`). Default is `text` (historical flattened page). Per-call `parse_mode` overrides this.
 - `DDG_REF_URL_THRESHOLD`: Search-result URLs longer than this many characters are replaced with short `ref://<id>` tokens (default: `120`). Set `0` to always show full URLs. Also `--ref-url-threshold`.
 
 3. Restart Claude Desktop
@@ -152,7 +146,7 @@ Corporate proxies that re-sign HTTPS traffic with their own CA (via `HTTPS_PROXY
 uvx --from duckduckgo-mcp-server-stealth duckduckgo-mcp-server --ca-certs /path/to/proxy-ca.pem
 ```
 
-Or set `DDG_CA_CERTS=/path/to/proxy-ca.pem`. The bundle is used by both the `search` and `fetch_content` tools, on the httpx and curl backends alike.
+Or set `DDG_CA_CERTS=/path/to/proxy-ca.pem`. The bundle is used by the `search` tool on the httpx and curl backends alike.
 
 As a last resort, `--no-ssl-verify` (or `DDG_SSL_VERIFY=0`) disables certificate verification entirely. This exposes traffic to interception by anyone on the network path — prefer `--ca-certs`.
 
@@ -160,7 +154,7 @@ As a last resort, `--no-ssl-verify` (or `DDG_SSL_VERIFY=0`) disables certificate
 
 Some sites — and, as of recently, DuckDuckGo's own search endpoint (`html.duckduckgo.com`) — block the default `httpx` client because of its distinctive TLS fingerprint, regardless of User-Agent. Cloudflare Bot Management and similar filters key on the JA3/TLS handshake, not on headers, so `html.duckduckgo.com` may answer `httpx` with an empty **HTTP 202** page (silently yielding "no results"). An opt-in backend, `curl` (implemented via `curl_cffi`), impersonates a real Chrome browser's TLS handshake and passes through those checks.
 
-Both the `search` tool and the `fetch_content` tool support these backends.
+The `search` tool supports these backends.
 
 **Installation:**
 
@@ -179,26 +173,7 @@ pip install "duckduckgo-mcp-server-stealth[curl]"
 | `httpx` | Lightweight async HTTP. Works on most sites.                                             | no                |
 | `curl` | Uses `curl_cffi` with Chrome 131 TLS impersonation. Passes TLS-fingerprint-based filters. | yes               |
 | `auto` | Tries `httpx` first; on 403 or a Cloudflare challenge response, retries with `curl`.      | yes               |
-| `browser` | Search only (default): real stealth Chromium via scrapling `StealthyFetcher`. Most reliable against DuckDuckGo bot detection. | no (core dependency) |
-
-**Two ways to configure the backend:**
-
-1. **Server-wide default** via the `--fetch-backend` CLI flag (applies to every `fetch_content` call):
-
-   ```bash
-   # Default behavior — uses httpx
-   uvx --from duckduckgo-mcp-server-stealth duckduckgo-mcp-server
-
-   # Force curl for every fetch (requires the [curl] extra)
-   uvx --from "duckduckgo-mcp-server-stealth[curl]" duckduckgo-mcp-server --fetch-backend curl
-
-   # Try httpx first, fall back to curl on 403 / Cloudflare challenge
-   uvx --from "duckduckgo-mcp-server-stealth[curl]" duckduckgo-mcp-server --fetch-backend auto
-   ```
-
-2. **Per-call override** via the `backend` argument on the `fetch_content` tool (overrides the CLI default for that single call). The tool exposes `backend` in its input schema, so an MCP client can choose `"httpx"`, `"curl"`, or `"auto"` on a fetch-by-fetch basis.
-
-For `fetch_content`, the default stays `httpx` so users who don't need the impersonation don't pay for the extra dependency.
+| `browser` | Default: real stealth Chromium via scrapling `StealthyFetcher`. Most reliable against DuckDuckGo bot detection. | no (core dependency) |
 
 #### Search backend
 
@@ -274,45 +249,13 @@ Formatted string containing search results with titles, URLs, and snippets.
 - Search with default settings: `search("python tutorial")`
 - Search with specific region: `search("latest news", region="jp-ja")` for Japanese news
 
-### 2. Content Fetching Tool
-
-```python
-async def fetch_content(
-    url: str,
-    start_index: int = 0,
-    max_length: int = 8000,
-    backend: Optional[str] = None,
-    parse_mode: Optional[str] = None,
-) -> str
-```
-
-Fetches and parses content from a webpage.
-
-**Parameters:**
-- `url`: The webpage URL to fetch content from, or a `ref://<id>` token from search results
-- `start_index`: Character offset to start reading from (for pagination)
-- `max_length`: Maximum number of characters to return
-- `backend`: Optional per-call override of the default fetch backend (`"httpx"`, `"curl"`, or `"auto"`). When omitted, uses whatever was set via `--fetch-backend` at server startup.
-- `parse_mode`: Optional per-call extractor (`"text"`, `"main"`, or `"markdown"`). When omitted, uses `DDG_PARSE_MODE` / `--parse-mode` (default `text`).
-
-**Returns:**
-Cleaned and formatted text content from the webpage. The parsed full page is cached in memory (default 5 minutes) so later pages via `start_index` do not re-download. Metadata includes `cache=hit` or `cache=miss` when the cache is enabled.
-
-> **SSRF protection:** By default `fetch_content` refuses URLs that resolve to
-> loopback, private (RFC1918), link-local (including the `169.254.169.254` cloud
-> metadata endpoint), reserved, multicast, or unspecified addresses, and it
-> re-validates every redirect hop. Only `http`/`https` URLs are allowed. For
-> trusted local deployments that need to fetch internal hosts, disable the guard
-> with `DDG_ALLOW_PRIVATE_URLS=1` or `--allow-private-urls`. See
-> [SECURITY.md](SECURITY.md) for details.
-
-### 3. Link Expansion Tool
+### 2. Link Expansion Tool
 
 ```python
 async def expand_link(token: str) -> str
 ```
 
-Search results replace URLs longer than `DDG_REF_URL_THRESHOLD` characters (default 120) with short, stable `ref://<id>` tokens so long tracking-laden links do not eat context. `fetch_content` accepts a token in place of a URL, so the model only needs this tool when it has to show or cite the real link.
+Search results replace URLs longer than `DDG_REF_URL_THRESHOLD` characters (default 120) with short, stable `ref://<id>` tokens so long tracking-laden links do not eat context. Use this tool when you need to show or cite the real link.
 
 **Parameters:**
 - `token`: A `ref://<id>` token exactly as it appeared in search results (the bare id also works)
@@ -325,19 +268,8 @@ The full original URL, or an error if the token is unknown. Tokens live in memor
 ### Rate Limiting
 
 - Search: 30 requests per minute by default (`DDG_SEARCH_RPM` / `--search-rpm`)
-- Content fetching: 20 requests per minute globally (`DDG_FETCH_RPM` / `--fetch-rpm`)
-- Optional per-host fetch cap, off by default (`DDG_FETCH_HOST_RPM` / `--fetch-host-rpm`)
 - Strategies: `sliding` (default) or `token_bucket` via `DDG_RATE_LIMIT_STRATEGY` / `--rate-limit-strategy`
 - HTTP 429 responses honor `Retry-After` (capped at 30s) and retry once
-- Cache hits on `fetch_content` skip both the download and the fetch rate limiter
-
-### Content cache
-
-- In-memory TTL cache of the fully parsed page (before pagination)
-- Default TTL 300 seconds, 64 entries, least-recently-used eviction
-- Errors are never cached
-- Configure with `DDG_CACHE_TTL` / `DDG_CACHE_MAX_ENTRIES` or `--cache-ttl` / `--cache-max-entries`
-- Set either value to `0` to disable
 
 ### Result Processing
 
@@ -345,16 +277,6 @@ The full original URL, or an error if the token is unknown. Tokens live in memor
 - Cleans up DuckDuckGo redirect URLs
 - Formats results for optimal LLM consumption
 - Truncates long content appropriately
-
-### Content parsing modes
-
-`fetch_content` accepts `parse_mode`:
-
-| Mode | Behavior |
-| --- | --- |
-| `text` | Historical default. Strip chrome, return flattened page text. |
-| `main` | Keep the primary `article` / `main` / content container only. |
-| `markdown` | Same primary content, rendered as lightweight markdown (headings, lists, links, code). |
 
 ### Content Safety
 

@@ -30,10 +30,10 @@ Issues = "https://github.com/HyperRamzey/duckduckgo-mcp-server-stealth/issues"
 
 # Optional extras. Install with e.g. `pip install 'duckduckgo-mcp-server-stealth[curl]'`.
 [project.optional-dependencies]
-# Enables the `--search-backend curl` / `--fetch-backend curl` options (and the
-# `auto` fallbacks), which use curl_cffi to impersonate a real browser's TLS
-# fingerprint. Optional because the default browser backend (scrapling
-# StealthyFetcher) is more reliable for DuckDuckGo search.
+# Enables the `--search-backend curl` option (and the `auto` fallback), which
+# uses curl_cffi to impersonate a real browser's TLS fingerprint. Optional
+# because the default browser backend (scrapling StealthyFetcher) is more
+# reliable for DuckDuckGo search.
 curl = ["curl_cffi>=0.7.0"]
 
 [project.scripts]
