@@ -5,11 +5,19 @@ from typing import List, Optional
 from dataclasses import dataclass
 from collections import OrderedDict
 import urllib.parse
+import contextlib
 import hashlib
+import importlib.util
+import json
+import platform
+import shlex
+import shutil
+import signal
 import sys
 import traceback
 import asyncio
 import argparse
+import weakref
 from datetime import datetime, timedelta
 import re
 import os
@@ -423,9 +431,408 @@ def _curl_cffi_available() -> bool:
 def _default_browser_profile_dir() -> str:
     """Dedicated persistent browser profile directory for the SPA backend."""
     state_home = os.getenv("XDG_STATE_HOME", "").strip()
-    if not state_home:
+    if state_home:
+        state_home = os.path.expanduser(state_home)
+    else:
         state_home = os.path.join(os.path.expanduser("~"), ".local", "state")
     return os.path.join(state_home, "duckduckgo-mcp-server", "browser-profile")
+
+
+def _default_browser_data_dir() -> str:
+    """Dedicated persistent browser binaries directory outside disposable cache.
+
+    Playwright and Patchright default to ``~/.cache/ms-playwright`` on Linux.
+    Two things routinely delete Chromium there:
+      1. ``~/.cache`` is disposable XDG cache and gets wiped by disk cleanup
+         or cache cleaners.
+      2. ``ms-playwright`` is shared across every Playwright/Patchright version
+         on the host, and any ``playwright install`` runs
+         ``_deleteStaleBrowsers()``, deleting revisions not listed in
+         ``.links/`` (such as Patchright's pinned Chromium when a newer
+         Playwright installs).
+
+    Storing the managed browser under ``XDG_DATA_HOME`` isolates it from both.
+    """
+    if sys.platform == "win32":
+        base = os.getenv("LOCALAPPDATA", "").strip()
+        if base:
+            base = os.path.expanduser(base)
+        else:
+            base = os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        return os.path.join(base, "duckduckgo-mcp-server", "browsers")
+    if sys.platform == "darwin":
+        return os.path.join(
+            os.path.expanduser("~"),
+            "Library",
+            "Application Support",
+            "duckduckgo-mcp-server",
+            "browsers",
+        )
+    data_home = os.getenv("XDG_DATA_HOME", "").strip()
+    if data_home:
+        data_home = os.path.expanduser(data_home)
+    else:
+        data_home = os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(data_home, "duckduckgo-mcp-server", "browsers")
+
+
+def _resolve_browsers_path(configured: str = "") -> str:
+    """Resolve the Playwright/Patchright browsers directory.
+
+    Precedence:
+      1. Explicit ``configured`` path (``DDG_BROWSERS_PATH`` / constructor arg).
+      2. Explicit ``PLAYWRIGHT_BROWSERS_PATH`` env var (e.g. Docker images).
+      3. Persistent per-app data directory (``_default_browser_data_dir()``).
+    """
+    raw = (configured or "").strip() or os.getenv("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if not raw:
+        return os.path.abspath(os.path.expanduser(_default_browser_data_dir()))
+    if raw == "0":
+        return "0"
+    return os.path.abspath(os.path.expanduser(raw))
+
+
+_BROWSER_ENV_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_browser_env_lock() -> asyncio.Lock:
+    """Per-event-loop lock serializing temporary PLAYWRIGHT_* env overrides."""
+    loop = asyncio.get_running_loop()
+    lock = _BROWSER_ENV_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _BROWSER_ENV_LOCKS[loop] = lock
+    return lock
+
+
+def _consume_task_exception(task: asyncio.Task) -> None:
+    """Mark exceptions on detached background tasks as retrieved."""
+    if not task.cancelled():
+        try:
+            task.exception()
+        except BaseException:
+            pass
+
+
+def _prune_obsolete_chromium_dirs(browsers_path: str, keep_revision: str) -> list[str]:
+    """Remove obsolete ``chromium-<old>`` dirs inside our dedicated default dir."""
+    if not browsers_path or browsers_path == "0" or not keep_revision:
+        return []
+    keep_name = f"chromium-{keep_revision}"
+    removed: list[str] = []
+    try:
+        entries = list(os.scandir(browsers_path))
+    except OSError:
+        return []
+    for entry in entries:
+        if entry.name == keep_name or entry.is_symlink():
+            continue
+        if not re.fullmatch(r"chromium-\d+", entry.name):
+            continue
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, ignore_errors=True)
+                if not os.path.exists(entry.path):
+                    removed.append(entry.name)
+        except OSError:
+            pass
+    if removed:
+        print(
+            f"[ddg-search] Pruned obsolete Chromium revision(s) in {browsers_path}: "
+            + ", ".join(sorted(removed)),
+            file=sys.stderr,
+        )
+    return removed
+
+
+async def _terminate_subprocess(proc) -> None:
+    """Terminate (and SIGKILL if needed) a subprocess and its POSIX process group."""
+    if proc.returncode is not None:
+        return
+    pid = getattr(proc, "pid", None)
+    pgid: Optional[int] = (
+        pid if (sys.platform != "win32" and isinstance(pid, int) and pid > 0) else None
+    )
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+
+    def _signal_target(sig) -> None:
+        if pgid is not None:
+            try:
+                os.killpg(pgid, sig)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            if sig == sigkill and sigkill != signal.SIGTERM:
+                proc.kill()
+            else:
+                proc.terminate()
+        except (ProcessLookupError, OSError):
+            pass
+
+    async def _force_kill() -> None:
+        if proc.returncode is None:
+            _signal_target(sigkill)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except BaseException:
+                pass
+
+    try:
+        _signal_target(signal.SIGTERM)
+        await asyncio.wait_for(proc.wait(), timeout=3.0)
+    except asyncio.CancelledError:
+        await _force_kill()
+        raise
+    except Exception:
+        await _force_kill()
+
+
+@contextlib.contextmanager
+def _scoped_env(updates: dict[str, Optional[str]]):
+    """Temporarily apply environment overrides and restore the prior state."""
+    previous: dict[str, Optional[str]] = {}
+    for key, value in updates.items():
+        previous[key] = os.environ.get(key)
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    try:
+        yield
+    finally:
+        for key, old_value in previous.items():
+            if old_value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_value
+
+
+def _patchright_chromium_spec() -> Optional[dict]:
+    """Read the Chromium revision expected by the installed patchright driver."""
+    try:
+        spec = importlib.util.find_spec("patchright")
+    except (ImportError, ValueError):
+        return None
+    if spec is None or not spec.origin:
+        return None
+    package_dir = os.path.join(os.path.dirname(spec.origin), "driver", "package")
+    browsers_json = os.path.join(package_dir, "browsers.json")
+    try:
+        with open(browsers_json, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    for entry in data.get("browsers", []):
+        if entry.get("name") == "chromium":
+            revision = str(entry.get("revision") or "").strip()
+            if revision:
+                return {
+                    "revision": revision,
+                    "browser_version": str(entry.get("browserVersion") or "").strip(),
+                    "package_dir": package_dir,
+                }
+    return None
+
+
+def _chromium_executable_candidates(browser_dir: str) -> list[str]:
+    """Candidate Chromium binary paths inside a Playwright/Patchright revision dir."""
+    machine = platform.machine().lower()
+    is_arm64 = machine in ("arm64", "aarch64")
+    if sys.platform == "win32":
+        rels = [
+            ("chrome-win64", "chrome.exe"),
+            ("chrome-win", "chrome.exe"),
+        ]
+    elif sys.platform == "darwin":
+        cft_arm = (
+            "chrome-mac-arm64",
+            "Google Chrome for Testing.app",
+            "Contents",
+            "MacOS",
+            "Google Chrome for Testing",
+        )
+        cft_x64 = (
+            "chrome-mac-x64",
+            "Google Chrome for Testing.app",
+            "Contents",
+            "MacOS",
+            "Google Chrome for Testing",
+        )
+        legacy = ("chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium")
+        rels = [cft_arm, cft_x64, legacy] if is_arm64 else [cft_x64, cft_arm, legacy]
+    else:
+        linux_arm = ("chrome-linux-arm64", "chrome")
+        linux_x64 = ("chrome-linux64", "chrome")
+        legacy_linux = ("chrome-linux", "chrome")
+        rels = (
+            [linux_arm, linux_x64, legacy_linux]
+            if is_arm64
+            else [linux_x64, linux_arm, legacy_linux]
+        )
+    return [os.path.join(browser_dir, *rel) for rel in rels]
+
+
+def _is_executable_file(path: str) -> bool:
+    try:
+        return os.path.isfile(path) and (
+            sys.platform == "win32" or os.access(path, os.X_OK)
+        )
+    except OSError:
+        return False
+
+
+def _is_patchright_chromium_installed(
+    browsers_path: str,
+) -> tuple[bool, Optional[str], Optional[str]]:
+    """Return ``(installed, browser_dir, revision)`` for Patchright's Chromium."""
+    spec = _patchright_chromium_spec()
+    if spec is None:
+        return False, None, None
+    revision = spec["revision"]
+    if browsers_path == "0":
+        root = os.path.join(spec["package_dir"], ".local-browsers")
+    else:
+        root = browsers_path
+    browser_dir = os.path.join(root, f"chromium-{revision}")
+    marker = os.path.join(browser_dir, "INSTALLATION_COMPLETE")
+    if not os.path.isfile(marker):
+        return False, browser_dir, revision
+    for candidate in _chromium_executable_candidates(browser_dir):
+        if _is_executable_file(candidate):
+            return True, browser_dir, revision
+    return False, browser_dir, revision
+
+
+_MISSING_BROWSER_SIGNALS = (
+    "Executable doesn't exist",
+    "Please run the following command to download new browsers",
+    "patchright install",
+    "playwright install",
+)
+
+
+def _is_missing_browser_error(exc: Exception) -> bool:
+    raw = str(exc)
+    return any(sig in raw for sig in _MISSING_BROWSER_SIGNALS)
+
+
+def _manual_browser_install_command(browsers_path: str) -> str:
+    if sys.platform != "win32":
+        quoted = shlex.quote(browsers_path)
+        py = shlex.quote(sys.executable)
+    else:
+        quoted = f'"{browsers_path}"'
+        py = f'"{sys.executable}"'
+    return (
+        f"PLAYWRIGHT_BROWSERS_PATH={quoted} PLAYWRIGHT_SKIP_BROWSER_GC=1 "
+        f"{py} -m patchright install chromium --no-shell"
+    )
+
+
+def _is_pid_running_chromium_for_profile(pid: int, profile_dir: str) -> bool:
+    """True when ``pid`` is a live browser process using ``profile_dir``."""
+    if pid <= 0:
+        return False
+    proc_cmdline = f"/proc/{pid}/cmdline"
+    if os.path.isdir("/proc"):
+        try:
+            with open(proc_cmdline, "rb") as fh:
+                raw = fh.read()
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        except OSError:
+            # Unreadable /proc entry (e.g. different UID); assume alive to stay safe.
+            return True
+        if not raw:
+            # Zombie or kernel thread has an empty cmdline.
+            return False
+        args = [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
+        if not args:
+            return False
+        profile_variants = {
+            os.path.normpath(p)
+            for p in (
+                profile_dir,
+                os.path.abspath(profile_dir),
+                os.path.realpath(profile_dir),
+            )
+        }
+        for idx, arg in enumerate(args):
+            if arg.startswith("--user-data-dir="):
+                candidate = os.path.normpath(arg.split("=", 1)[1])
+                if candidate in profile_variants:
+                    return True
+            elif arg == "--user-data-dir" and idx + 1 < len(args):
+                candidate = os.path.normpath(args[idx + 1])
+                if candidate in profile_variants:
+                    return True
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _cleanup_stale_profile_locks(profile_dir: str) -> bool:
+    """Remove dangling Chromium ``Singleton*`` locks left by a crash or SIGKILL.
+
+    On Linux Chromium creates ``SingletonLock`` as a symlink to
+    ``<hostname>-<pid>``. If Chromium died hard (OOM, ENOSPC, SIGKILL) or the
+    hostname changed, stale symlinks can permanently block relaunch with
+    ``ProcessSingleton`` / ``exitCode=21``. Only remove them when the owning
+    PID is demonstrably dead or belongs to another process.
+    """
+    if sys.platform == "win32" or not profile_dir:
+        return False
+    lock_path = os.path.join(profile_dir, "SingletonLock")
+    if not os.path.lexists(lock_path):
+        return False
+    if not os.path.islink(lock_path):
+        return False
+    try:
+        target = os.readlink(lock_path)
+    except OSError:
+        return False
+
+    host, sep, pid_str = target.rpartition("-")
+    if not sep or not (pid_str.isascii() and pid_str.isdigit()):
+        stale = True
+    elif host != socket.gethostname():
+        stale = True
+    else:
+        try:
+            pid = int(pid_str)
+        except ValueError:
+            stale = True
+        else:
+            stale = not _is_pid_running_chromium_for_profile(pid, profile_dir)
+
+    if not stale:
+        return False
+
+    removed = False
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        path = os.path.join(profile_dir, name)
+        if os.path.lexists(path):
+            try:
+                os.unlink(path)
+                removed = True
+            except OSError:
+                pass
+    if removed:
+        print(
+            f"[ddg-search] Removed stale Chromium profile lock ({target}) in {profile_dir}",
+            file=sys.stderr,
+        )
+    return removed
 
 
 def _format_retry_after(seconds: float) -> str:
@@ -505,6 +912,10 @@ class DuckDuckGoSearcher:
         challenge_cooldown_max: float = 1800.0,
         browser_headless: bool = True,
         browser_idle_timeout_s: float = 10.0,
+        browser_data_dir: str = "",
+        browser_auto_install: bool = True,
+        browser_install_timeout_s: float = 300.0,
+        browser_install_cooldown_s: float = 60.0,
     ):
         """
         Initialize DuckDuckGo searcher
@@ -543,11 +954,19 @@ class DuckDuckGoSearcher:
         self.ref_url_threshold = max(0, int(ref_url_threshold))
         self.links = link_registry if link_registry is not None else links
         self.browser_profile_dir = browser_profile_dir or _default_browser_profile_dir()
+        self._owns_browser_data_dir = not (
+            (browser_data_dir or "").strip()
+            or os.getenv("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+        )
+        self.browser_data_dir = _resolve_browsers_path(browser_data_dir)
         self.browser_timeout_ms = max(2000, int(browser_timeout_ms))
         self.browser_query_gap_ms = max(0, int(browser_query_gap_ms))
         self.browser_executable_path = (browser_executable_path or "").strip()
         self.browser_headless = bool(browser_headless)
         self.browser_idle_timeout_s = max(0.0, float(browser_idle_timeout_s))
+        self.browser_auto_install = bool(browser_auto_install)
+        self.browser_install_timeout_s = max(10.0, float(browser_install_timeout_s))
+        self.browser_install_cooldown_s = max(0.0, float(browser_install_cooldown_s))
         self.challenge_cooldown_base = max(1.0, float(challenge_cooldown_base))
         self.challenge_cooldown_max = max(
             self.challenge_cooldown_base, float(challenge_cooldown_max)
@@ -556,6 +975,11 @@ class DuckDuckGoSearcher:
         self._browser_session = None
         self._browser_lock = asyncio.Lock()
         self._browser_idle_task = None
+        self._browser_install_lock = asyncio.Lock()
+        self._browser_install_task: Optional[asyncio.Task] = None
+        self._browser_install_task_force = False
+        self._browser_install_failed_until = 0.0
+        self._browser_install_last_error = ""
         self._last_browser_search = 0.0
         # Challenge circuit breaker state.
         self._challenge_until = 0.0
@@ -825,19 +1249,241 @@ class DuckDuckGoSearcher:
             f"cooling down for {_format_retry_after(retry_after)} to avoid extending "
             "the block; this is not an empty result set. Do not retry immediately."
         )
+        print(f"[ddg-search] {message}", file=sys.stderr)
         await ctx.error(message)
         raise SearchChallengeError(message, retry_after)
+
+    def _effective_custom_executable(self) -> str:
+        return (
+            self.browser_executable_path
+            or os.getenv("SCRAPLING_EXECUTABLE_PATH", "").strip()
+        )
+
+    def _uses_custom_browser_executable(self) -> bool:
+        return bool(self._effective_custom_executable())
 
     def _browser_failure_message(self, exc: Exception) -> str:
         detail = f"{type(exc).__name__}: {exc}"
         hints = []
         raw = str(exc)
-        if "Executable doesn't exist" in raw or "patchright install" in raw:
-            hints.append("install the browser with: patchright install chromium")
+        if _is_missing_browser_error(exc):
+            if self._uses_custom_browser_executable():
+                hints.append(
+                    "check DDG_BROWSER_EXECUTABLE_PATH / SCRAPLING_EXECUTABLE_PATH "
+                    f"('{self._effective_custom_executable()}')"
+                )
+            else:
+                hints.append(
+                    "install the browser with: "
+                    + _manual_browser_install_command(self.browser_data_dir)
+                )
         if "DISPLAY" in raw or "X server" in raw or "Xvfb" in raw:
             hints.append("use headless mode (default) or run under a virtual display (xvfb-run -a)")
+        if "ProcessSingleton" in raw or "exitCode=21" in raw:
+            hints.append(
+                f"profile directory '{self.browser_profile_dir}' appears locked by another Chromium process"
+            )
         hint = f" ({'; '.join(hints)})" if hints else ""
         return f"Browser search failed: {detail}{hint}"
+
+    async def _run_patchright_install(self, *, force: bool = False) -> None:
+        """Install Patchright's Chromium into ``self.browser_data_dir`` without GC."""
+        try:
+            from patchright._impl._driver import (  # pyright: ignore[reportMissingImports]
+                compute_driver_executable,
+                get_driver_env,
+            )
+        except ImportError as e:
+            raise RuntimeError(
+                "patchright is not installed; install it via: pip install 'scrapling[fetchers]'"
+            ) from e
+
+        if self.browser_data_dir != "0":
+            try:
+                os.makedirs(self.browser_data_dir, mode=0o755, exist_ok=True)
+            except OSError as e:
+                raise RuntimeError(
+                    f"Could not create browsers directory '{self.browser_data_dir}': {e}"
+                ) from e
+
+        node_exe, cli_js = compute_driver_executable()
+        env = get_driver_env()
+        env["PLAYWRIGHT_BROWSERS_PATH"] = self.browser_data_dir
+        env["PLAYWRIGHT_SKIP_BROWSER_GC"] = "1"
+        env["PLAYWRIGHT_DOWNLOAD_NO_PROGRESS"] = "1"
+
+        async def _exec_install(use_no_shell: bool) -> tuple[int, str]:
+            cmd = [node_exe, cli_js, "install", "chromium"]
+            if use_no_shell:
+                cmd.append("--no-shell")
+            if force:
+                cmd.append("--force")
+
+            # Never inherit stdout: in stdio MCP mode stdout carries JSON-RPC frames.
+            # start_new_session isolates the process group on POSIX so timeout/cancel
+            # kills both node and its forked oopBrowserDownload child cleanly.
+            subproc_kwargs: dict = dict(
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            if sys.platform != "win32":
+                subproc_kwargs["start_new_session"] = True
+            proc = await asyncio.create_subprocess_exec(*cmd, **subproc_kwargs)
+            try:
+                stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                    proc.communicate(), timeout=self.browser_install_timeout_s
+                )
+            except asyncio.CancelledError:
+                await _terminate_subprocess(proc)
+                raise
+            except TimeoutError as exc:
+                await _terminate_subprocess(proc)
+                raise RuntimeError(
+                    f"Timed out after {int(self.browser_install_timeout_s)}s installing "
+                    f"Patchright Chromium into {self.browser_data_dir}"
+                ) from exc
+
+            output = (
+                stderr_bytes.decode("utf-8", errors="replace").strip()
+                or stdout_bytes.decode("utf-8", errors="replace").strip()
+            )
+            return int(proc.returncode or 0), output
+
+        returncode, output = await _exec_install(use_no_shell=True)
+        if returncode != 0 and "unknown option" in output.lower() and "--no-shell" in output:
+            returncode, output = await _exec_install(use_no_shell=False)
+
+        if returncode != 0:
+            tail = output[-500:] if len(output) > 500 else output
+            detail = f": {tail}" if tail else ""
+            raise RuntimeError(
+                f"patchright install exited with code {returncode}{detail}"
+            )
+
+        installed, expected_dir, revision = _is_patchright_chromium_installed(
+            self.browser_data_dir
+        )
+        if expected_dir is not None and not installed:
+            raise RuntimeError(
+                f"patchright install exited 0 but Chromium binary is still missing or "
+                f"incomplete at {expected_dir}"
+            )
+        if self._owns_browser_data_dir and installed and revision:
+            _prune_obsolete_chromium_dirs(self.browser_data_dir, revision)
+
+    async def ensure_browser_installed(self, *, force: bool = False) -> bool:
+        """Ensure Patchright's Chromium is present in ``self.browser_data_dir``.
+
+        Returns True when an installation ran, False when Chromium was already
+        present or a custom executable path is configured.
+        """
+        if self._uses_custom_browser_executable():
+            return False
+
+        async with self._browser_install_lock:
+            installed, browser_dir, _rev = _is_patchright_chromium_installed(
+                self.browser_data_dir
+            )
+            if not force and installed:
+                return False
+
+            # Patchright's non-force install skips downloading whenever
+            # INSTALLATION_COMPLETE exists, even if the chrome binary itself is
+            # missing or non-executable. Escalate to --force to repair it.
+            effective_force = force or (
+                browser_dir is not None
+                and os.path.isfile(os.path.join(browser_dir, "INSTALLATION_COMPLETE"))
+            )
+
+            now = time.monotonic()
+            if now < self._browser_install_failed_until:
+                wait_s = self._browser_install_failed_until - now
+                detail = (
+                    f" ({self._browser_install_last_error})"
+                    if self._browser_install_last_error
+                    else ""
+                )
+                raise SearchBackendError(
+                    f"Automatic browser installation recently failed{detail}; "
+                    f"retrying in {_format_retry_after(wait_s)} "
+                    f"(or install manually: {_manual_browser_install_command(self.browser_data_dir)})"
+                )
+
+            spec = _patchright_chromium_spec()
+            rev_label = f" (revision {spec['revision']})" if spec else ""
+            print(
+                f"[ddg-search] Installing Patchright Chromium{rev_label} into persistent "
+                f"directory {self.browser_data_dir}...",
+                file=sys.stderr,
+            )
+            try:
+                await self._run_patchright_install(force=effective_force)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self._browser_install_last_error = str(e)
+                self._browser_install_failed_until = (
+                    time.monotonic() + self.browser_install_cooldown_s
+                )
+                message = (
+                    f"Automatic browser installation failed: {e} "
+                    f"(manual fix: {_manual_browser_install_command(self.browser_data_dir)})"
+                )
+                print(f"[ddg-search] {message}", file=sys.stderr)
+                raise SearchBackendError(message) from e
+
+            self._browser_install_failed_until = 0.0
+            self._browser_install_last_error = ""
+            print(
+                f"[ddg-search] Patchright Chromium{rev_label} installed in {self.browser_data_dir}",
+                file=sys.stderr,
+            )
+            return True
+
+    async def _run_detached_install(self, *, force: bool = False) -> bool:
+        try:
+            return await self.ensure_browser_installed(force=force)
+        finally:
+            if self._browser_install_task is asyncio.current_task():
+                self._browser_install_task = None
+                self._browser_install_task_force = False
+
+    def _start_detached_install_task(self, *, force: bool = False) -> asyncio.Task:
+        if self._browser_install_task is not None and not self._browser_install_task.done():
+            return self._browser_install_task
+        self._browser_install_task_force = force
+        task = asyncio.create_task(self._run_detached_install(force=force))
+        task.add_done_callback(_consume_task_exception)
+        self._browser_install_task = task
+        return task
+
+    async def _await_browser_install(self, *, force: bool = False) -> None:
+        """Await a detached install task without letting caller cancellation kill it."""
+        task = self._browser_install_task
+        if task is not None and not task.done():
+            was_forced = self._browser_install_task_force
+            await asyncio.shield(task)
+            if not force or was_forced:
+                return
+        task = self._start_detached_install_task(force=force)
+        await asyncio.shield(task)
+
+    def start_background_browser_ensure(self):
+        """Schedule a non-blocking startup install when Chromium is missing."""
+        if (
+            self.backend != "browser"
+            or not self.browser_auto_install
+            or self._uses_custom_browser_executable()
+        ):
+            return None
+        installed, browser_dir, _rev = _is_patchright_chromium_installed(
+            self.browser_data_dir
+        )
+        if installed or browser_dir is None:
+            return None
+        return self._start_detached_install_task(force=False)
 
     def _make_browser_session(self):
         """Build the persistent scrapling AsyncStealthySession (headless SPA + spoof hooks)."""
@@ -849,8 +1495,13 @@ class DuckDuckGoSearcher:
                 "which is not installed. Install it: pip install 'scrapling[fetchers]'"
             ) from e
 
-        profile_dir = os.path.expanduser(self.browser_profile_dir)
-        os.makedirs(profile_dir, mode=0o700, exist_ok=True)
+        profile_dir = os.path.abspath(os.path.expanduser(self.browser_profile_dir))
+        try:
+            os.makedirs(profile_dir, mode=0o700, exist_ok=True)
+        except OSError as e:
+            raise SearchBackendError(
+                f"Could not create browser profile directory '{profile_dir}': {e}"
+            ) from e
         kwargs: dict = dict(
             headless=self.browser_headless,
             user_data_dir=profile_dir,
@@ -871,28 +1522,110 @@ class DuckDuckGoSearcher:
         user_agent = os.getenv("DDG_BROWSER_USER_AGENT", "").strip()
         if user_agent:
             kwargs["useragent"] = user_agent
+
         if self.browser_executable_path:
-            kwargs["executable_path"] = os.path.expanduser(self.browser_executable_path)
+            exec_path = os.path.abspath(os.path.expanduser(self.browser_executable_path))
+            if not _is_executable_file(exec_path):
+                raise SearchBackendError(
+                    f"Configured browser executable not found or not executable: {exec_path}"
+                )
+            # Scrapling's StealthConfig silently drops an ``executable_path`` kwarg;
+            # it reads ``SCRAPLING_EXECUTABLE_PATH`` during session initialization.
+            with _scoped_env({"SCRAPLING_EXECUTABLE_PATH": exec_path}):
+                session = AsyncStealthySession(**kwargs)
+            browser_options = getattr(session, "_browser_options", None)
+            if isinstance(browser_options, dict):
+                browser_options["executable_path"] = exec_path
+            return session
+
         return AsyncStealthySession(**kwargs)
 
+    async def _start_browser_session(self, session) -> None:
+        if self.browser_data_dir != "0":
+            try:
+                os.makedirs(self.browser_data_dir, mode=0o755, exist_ok=True)
+            except OSError:
+                pass
+        _cleanup_stale_profile_locks(
+            os.path.abspath(os.path.expanduser(self.browser_profile_dir))
+        )
+        async with _get_browser_env_lock():
+            with _scoped_env(
+                {
+                    "PLAYWRIGHT_BROWSERS_PATH": self.browser_data_dir,
+                    "PLAYWRIGHT_SKIP_BROWSER_GC": "1",
+                }
+            ):
+                await session.start()
+
     async def _get_browser_session(self):
-        if self._browser_session is None:
+        if self._browser_session is not None:
+            return self._browser_session
+
+        install_task = self._browser_install_task
+        if install_task is not None and not install_task.done():
+            await asyncio.shield(install_task)
+
+        attempted_install = False
+        while True:
             try:
                 session = self._make_browser_session()
             except SearchBackendError:
                 raise
             except Exception as e:
                 raise SearchBackendError(self._browser_failure_message(e)) from e
+
+            # Preflight real Scrapling sessions before spawning Node so partial/missing
+            # installs (e.g. stdio cold start or truncated chrome without
+            # INSTALLATION_COMPLETE) repair cleanly instead of failing with ENOEXEC.
+            if (
+                not attempted_install
+                and self.browser_auto_install
+                and not self._uses_custom_browser_executable()
+                and type(session).__module__.startswith("scrapling.")
+            ):
+                installed, browser_dir, _rev = _is_patchright_chromium_installed(
+                    self.browser_data_dir
+                )
+                if browser_dir is not None and not installed:
+                    attempted_install = True
+                    await self._await_browser_install(force=False)
+
             try:
-                await session.start()
+                await self._start_browser_session(session)
             except Exception as e:
                 try:
                     await asyncio.wait_for(session.close(), timeout=5.0)
                 except Exception:
                     pass
+                can_heal = (
+                    not attempted_install
+                    and self.browser_auto_install
+                    and not self._uses_custom_browser_executable()
+                )
+                needs_heal = can_heal and (
+                    _is_missing_browser_error(e)
+                    or (
+                        type(session).__module__.startswith("scrapling.")
+                        and (
+                            (status := _is_patchright_chromium_installed(self.browser_data_dir))[1]
+                            is not None
+                            and not status[0]
+                        )
+                    )
+                )
+                if needs_heal:
+                    attempted_install = True
+                    print(
+                        "[ddg-search] Browser executable missing or broken; auto-healing into "
+                        f"{self.browser_data_dir}",
+                        file=sys.stderr,
+                    )
+                    await self._await_browser_install(force=True)
+                    continue
                 raise SearchBackendError(self._browser_failure_message(e)) from e
             self._browser_session = session
-        return self._browser_session
+            return self._browser_session
 
     def _cancel_browser_idle(self) -> None:
         task = self._browser_idle_task
@@ -944,10 +1677,15 @@ class DuckDuckGoSearcher:
         """Stop the persistent browser (bounded so systemd shutdown does not hang)."""
         idle_task = self._browser_idle_task
         self._cancel_browser_idle()
-        if idle_task is not None:
+        install_task = self._browser_install_task
+        self._browser_install_task = None
+        if install_task is not None and not install_task.done():
+            install_task.cancel()
+        pending = [t for t in (idle_task, install_task) if t is not None]
+        if pending:
             try:
                 await asyncio.wait_for(
-                    asyncio.gather(idle_task, return_exceptions=True), timeout=5.0
+                    asyncio.gather(*pending, return_exceptions=True), timeout=5.0
                 )
             except Exception:
                 pass
@@ -995,6 +1733,7 @@ class DuckDuckGoSearcher:
             try:
                 session = await self._get_browser_session()
             except SearchBackendError as e:
+                print(f"[ddg-search] {e}", file=sys.stderr)
                 await ctx.error(str(e))
                 raise
 
@@ -1017,6 +1756,7 @@ class DuckDuckGoSearcher:
                     )
                 except Exception as e:
                     message = self._browser_failure_message(e)
+                    print(f"[ddg-search] {message}", file=sys.stderr)
                     await ctx.error(message)
                     await self._close_browser_session()
                     raise SearchBackendError(message) from e
@@ -1048,6 +1788,7 @@ class DuckDuckGoSearcher:
                     )
                 except Exception as e:
                     message = self._browser_failure_message(e)
+                    print(f"[ddg-search] {message}", file=sys.stderr)
                     await ctx.error(message)
                     await self._close_browser_session()
                     raise SearchBackendError(message) from e
@@ -1850,8 +2591,25 @@ class WebContentFetcher:
             return f"Error: An unexpected error occurred while fetching the webpage ({str(e)})"
 
 
+_mcp_lifespan_depth = 0
+_http_lifespan_active = False
+
+
+@contextlib.asynccontextmanager
+async def _mcp_lifespan(_server):
+    """Close the persistent browser on stdio / direct MCP exit, never mid-HTTP-server."""
+    global _mcp_lifespan_depth
+    _mcp_lifespan_depth += 1
+    try:
+        yield {}
+    finally:
+        _mcp_lifespan_depth = max(0, _mcp_lifespan_depth - 1)
+        if _mcp_lifespan_depth == 0 and not _http_lifespan_active:
+            await searcher.aclose()
+
+
 # Initialize the MCP server
-mcp = MCPServer("ddg-search")
+mcp = MCPServer("ddg-search", lifespan=_mcp_lifespan)
 
 # Endpoint paths for the HTTP transports (the SDK defaults, made explicit so the
 # startup banner and the mounted apps cannot drift apart).
@@ -1933,6 +2691,7 @@ SEARCH_RPM = _env_int("DDG_SEARCH_RPM", 30, minimum=1)
 RATE_LIMIT_STRATEGY = os.getenv("DDG_RATE_LIMIT_STRATEGY", "sliding").strip().lower() or "sliding"
 REF_URL_THRESHOLD = _env_int("DDG_REF_URL_THRESHOLD", DEFAULT_REF_URL_THRESHOLD, minimum=0)
 BROWSER_PROFILE_DIR = os.getenv("DDG_BROWSER_PROFILE_DIR", "").strip()
+BROWSERS_PATH = os.getenv("DDG_BROWSERS_PATH", "").strip()
 BROWSER_TIMEOUT_MS = _env_int("DDG_BROWSER_TIMEOUT_MS", 25000, minimum=2000)
 BROWSER_QUERY_GAP_MS = _env_int("DDG_BROWSER_QUERY_GAP_MS", 2000, minimum=0)
 BROWSER_EXECUTABLE_PATH = os.getenv("DDG_BROWSER_EXECUTABLE_PATH", "").strip()
@@ -1943,6 +2702,13 @@ BROWSER_HEADLESS = os.getenv("DDG_BROWSER_HEADLESS", "1").strip().lower() not in
     "off",
 )
 BROWSER_IDLE_TIMEOUT_S = _env_int("DDG_BROWSER_IDLE_TIMEOUT_S", 10, minimum=0)
+BROWSER_AUTO_INSTALL = os.getenv("DDG_BROWSER_AUTO_INSTALL", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+BROWSER_INSTALL_TIMEOUT_S = _env_int("DDG_BROWSER_INSTALL_TIMEOUT_S", 300, minimum=10)
 CHALLENGE_COOLDOWN_BASE_S = _env_int("DDG_CHALLENGE_COOLDOWN_BASE_S", 300, minimum=1)
 CHALLENGE_COOLDOWN_MAX_S = _env_int("DDG_CHALLENGE_COOLDOWN_MAX_S", 1800, minimum=1)
 
@@ -1977,6 +2743,7 @@ searcher = DuckDuckGoSearcher(
     rate_limit_strategy=RATE_LIMIT_STRATEGY,
     ref_url_threshold=REF_URL_THRESHOLD,
     browser_profile_dir=BROWSER_PROFILE_DIR,
+    browser_data_dir=BROWSERS_PATH,
     browser_timeout_ms=BROWSER_TIMEOUT_MS,
     browser_query_gap_ms=BROWSER_QUERY_GAP_MS,
     browser_executable_path=BROWSER_EXECUTABLE_PATH,
@@ -1984,6 +2751,8 @@ searcher = DuckDuckGoSearcher(
     challenge_cooldown_max=CHALLENGE_COOLDOWN_MAX_S,
     browser_headless=BROWSER_HEADLESS,
     browser_idle_timeout_s=BROWSER_IDLE_TIMEOUT_S,
+    browser_auto_install=BROWSER_AUTO_INSTALL,
+    browser_install_timeout_s=BROWSER_INSTALL_TIMEOUT_S,
 )
 print("DuckDuckGo MCP Server initialized:", file=sys.stderr)
 print(f"  SafeSearch: {safe_search.name} (kp={safe_search.value})", file=sys.stderr)
@@ -1995,8 +2764,18 @@ print(
 )
 if SEARCH_BACKEND == "browser":
     browser_mode = "headless SPA" if BROWSER_HEADLESS else "headful SPA"
+    custom_exec = searcher._effective_custom_executable()
+    browser_bin_desc = (
+        f"executable={custom_exec}"
+        if custom_exec
+        else (
+            f"browsers={searcher.browser_data_dir} "
+            f"auto_install={'on' if searcher.browser_auto_install else 'off'}"
+        )
+    )
     print(
-        f"  Browser: {browser_mode} profile={searcher.browser_profile_dir} "
+        f"  Browser: {browser_mode} {browser_bin_desc} "
+        f"profile={searcher.browser_profile_dir} "
         f"idle={BROWSER_IDLE_TIMEOUT_S}s timeout={BROWSER_TIMEOUT_MS}ms "
         f"cooldown={CHALLENGE_COOLDOWN_BASE_S}-{CHALLENGE_COOLDOWN_MAX_S}s",
         file=sys.stderr,
@@ -2218,6 +2997,7 @@ def main():
             rate_limit_strategy=rate_strategy,
             ref_url_threshold=ref_url_threshold,
             browser_profile_dir=BROWSER_PROFILE_DIR,
+            browser_data_dir=BROWSERS_PATH,
             browser_timeout_ms=BROWSER_TIMEOUT_MS,
             browser_query_gap_ms=BROWSER_QUERY_GAP_MS,
             browser_executable_path=BROWSER_EXECUTABLE_PATH,
@@ -2225,6 +3005,8 @@ def main():
             challenge_cooldown_max=CHALLENGE_COOLDOWN_MAX_S,
             browser_headless=BROWSER_HEADLESS,
             browser_idle_timeout_s=BROWSER_IDLE_TIMEOUT_S,
+            browser_auto_install=BROWSER_AUTO_INSTALL,
+            browser_install_timeout_s=BROWSER_INSTALL_TIMEOUT_S,
         )
         print(f"  Search backend: {searcher.backend}", file=sys.stderr)
         print(
@@ -2305,11 +3087,17 @@ def main():
 
         @asynccontextmanager
         async def lifespan(app):
-            async with base_lifespan(app):
-                try:
-                    yield
-                finally:
-                    await searcher.aclose()
+            global _http_lifespan_active
+            _http_lifespan_active = True
+            try:
+                async with base_lifespan(app):
+                    searcher.start_background_browser_ensure()
+                    try:
+                        yield
+                    finally:
+                        await searcher.aclose()
+            finally:
+                _http_lifespan_active = False
 
         app = Starlette(routes=combined_routes, lifespan=lifespan)
 

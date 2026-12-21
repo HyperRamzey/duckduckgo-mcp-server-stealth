@@ -56,6 +56,11 @@ Environment variables read at startup (not per-request):
 - `DDG_SAFE_SEARCH`: `STRICT` | `MODERATE` (default) | `OFF`
 - `DDG_REGION`: Region code like `us-en`, `cn-zh`, `jp-ja`, `wt-wt`
 - `DDG_SEARCH_BACKEND`: `browser` (default) | `auto` | `httpx` | `curl` — backend for the search tool. `browser` drives a real stealth Chromium via scrapling's `StealthyFetcher` (core dependency; most reliable against DuckDuckGo bot detection). `auto` falls back to curl_cffi Chrome TLS impersonation when DuckDuckGo returns a fingerprint block (HTTP 202/403); `curl`/fallback need the `[curl]` extra. Also settable via `--search-backend`.
+- `DDG_BROWSERS_PATH`: persistent directory where Patchright's Chromium binary is stored. Defaults to `PLAYWRIGHT_BROWSERS_PATH` if set, otherwise `$XDG_DATA_HOME/duckduckgo-mcp-server/browsers` (`~/.local/share/duckduckgo-mcp-server/browsers` on Linux) — kept outside `~/.cache/ms-playwright` so cache cleaners and other Playwright installs' browser GC cannot delete it.
+- `DDG_BROWSER_AUTO_INSTALL`: `1` (default) | `0` — automatically install Patchright Chromium (`--no-shell`, `PLAYWRIGHT_SKIP_BROWSER_GC=1`) into `DDG_BROWSERS_PATH` at HTTP startup or when a launch fails with a missing/incomplete executable; prunes obsolete `chromium-*` revisions inside the default data dir after a verified upgrade.
+- `DDG_BROWSER_INSTALL_TIMEOUT_S`: timeout in seconds for automatic browser download/install (default `300`, min `10`).
+- `DDG_BROWSER_PROFILE_DIR`: persistent Chromium profile directory (default `$XDG_STATE_HOME/duckduckgo-mcp-server/browser-profile`). Stale `SingletonLock` symlinks left after a crash/SIGKILL on Linux are cleaned automatically before launch.
+- `DDG_BROWSER_EXECUTABLE_PATH`: optional path to an explicit Chromium-compatible binary (passed to scrapling via `SCRAPLING_EXECUTABLE_PATH`; disables managed auto-install).
 - `DDG_ALLOWED_HOSTS` / `DDG_ALLOWED_ORIGINS`: comma-separated Host/Origin allow-lists for the HTTP transports (DNS-rebinding protection). Needed behind a reverse proxy / in Docker to avoid `421 Misdirected Request`. Also `--allowed-hosts` / `--allowed-origins`, or `--disable-dns-rebinding-protection` (`DDG_DISABLE_DNS_REBINDING_PROTECTION`).
 - `DDG_CA_CERTS`: path to a PEM CA bundle for verifying TLS on outbound requests (needed behind TLS-intercepting proxies — httpx no longer reads `SSL_CERT_FILE`). `DDG_SSL_VERIFY=0` disables verification entirely (discouraged). Also `--ca-certs` / `--no-ssl-verify`. Applies to both search client sites (httpx + curl_cffi).
 - `DDG_RATE_LIMIT_STRATEGY`: `sliding` (default) or `token_bucket`. Also `--rate-limit-strategy`.
@@ -64,8 +69,8 @@ Environment variables read at startup (not per-request):
 
 ## Testing
 
-- **Unit tests** (`test_server.py`): 149 tests using `unittest` style with `unittest.mock.patch` to mock httpx. Covers rate limiter, search parsing, and configuration.
-- **E2E tests** (`test_e2e.py`): 4 tests using `pytest-asyncio` with the MCP SDK's in-memory `mcp.client.Client(server)` for MCP client/server testing.
+- **Unit tests** (`test_server.py`): `unittest` suite with `unittest.mock.patch` covering rate limiting, search parsing, persistent browser lifecycle/self-healing, and configuration.
+- **E2E tests** (`test_e2e.py`): `pytest-asyncio` tests using the MCP SDK's in-memory `mcp.client.Client(server)` for MCP client/server testing.
 - **CI**: GitHub Actions (`.github/workflows/test.yml`) runs a `test` job (pytest on Python 3.10–3.14) and a `quality` job (`ruff check` — blocking — plus a non-blocking `pip-audit` dependency scan), all using `astral-sh/setup-uv`.
 
 ## Key Dependencies

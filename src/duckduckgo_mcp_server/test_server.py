@@ -41,6 +41,18 @@ from duckduckgo_mcp_server.server import (
     _parse_spa_search_results,
     _browser_page_setup,
     _log_search_outcome,
+    _default_browser_data_dir,
+    _default_browser_profile_dir,
+    _resolve_browsers_path,
+    _patchright_chromium_spec,
+    _is_patchright_chromium_installed,
+    _is_missing_browser_error,
+    _manual_browser_install_command,
+    _is_pid_running_chromium_for_profile,
+    _cleanup_stale_profile_locks,
+    _prune_obsolete_chromium_dirs,
+    _terminate_subprocess,
+    _mcp_lifespan,
     SearchChallengeError,
     SearchBackendError,
     _resolve_ssl_verify,
@@ -1215,7 +1227,7 @@ class TestDuckDuckGoSearcherBackend(unittest.TestCase):
         self.assertTrue(session.fetch_calls[1][0].startswith("https://duckduckgo.com/"))
 
     def test_browser_backend_launch_failure_is_actionable(self):
-        searcher = DuckDuckGoSearcher(backend="browser")
+        searcher = DuckDuckGoSearcher(backend="browser", browser_auto_install=False)
         session = FakeBrowserSession()
         session.start = AsyncMock(
             side_effect=RuntimeError(
@@ -1230,7 +1242,9 @@ class TestDuckDuckGoSearcherBackend(unittest.TestCase):
 
         message = str(ctx.exception)
         self.assertIn("Executable doesn't exist", message)
-        self.assertIn("patchright install chromium", message)
+        self.assertIn("-m patchright install chromium --no-shell", message)
+        self.assertIn("PLAYWRIGHT_BROWSERS_PATH=", message)
+        self.assertIn("PLAYWRIGHT_SKIP_BROWSER_GC=1", message)
         session.close.assert_awaited()
 
     def test_browser_backend_missing_scrapling_raises_backend_error(self):
@@ -1264,6 +1278,911 @@ class TestDuckDuckGoSearcherBackend(unittest.TestCase):
         self.assertEqual(session.close_calls, 1)
         self.assertIsNone(searcher._browser_session)
         self.assertIsNone(searcher._browser_idle_task)
+
+
+class TestPersistentBrowserLifecycle(unittest.TestCase):
+    """Persistent browser dir, executable_path wiring, auto-healing, and lock recovery."""
+
+    def test_default_browser_data_dir_uses_xdg_data_not_cache(self):
+        with tempfile.TemporaryDirectory() as xdg_data:
+            with patch.dict(os.environ, {"XDG_DATA_HOME": xdg_data}, clear=False), \
+                 patch.object(sys, "platform", "linux"):
+                path = _default_browser_data_dir()
+        self.assertEqual(
+            path, os.path.join(xdg_data, "duckduckgo-mcp-server", "browsers")
+        )
+        self.assertNotIn("ms-playwright", path)
+        self.assertNotIn(".cache", path)
+
+    def test_resolve_browsers_path_precedence(self):
+        with tempfile.TemporaryDirectory() as td:
+            ddg_dir = os.path.join(td, "ddg-browsers")
+            pw_dir = os.path.join(td, "pw-browsers")
+            xdg_data = os.path.join(td, "xdg-data")
+            with patch.dict(
+                os.environ,
+                {"PLAYWRIGHT_BROWSERS_PATH": pw_dir, "XDG_DATA_HOME": xdg_data},
+                clear=False,
+            ), patch.object(sys, "platform", "linux"):
+                self.assertEqual(_resolve_browsers_path(ddg_dir), os.path.abspath(ddg_dir))
+                self.assertEqual(_resolve_browsers_path(""), os.path.abspath(pw_dir))
+                self.assertEqual(_resolve_browsers_path("0"), "0")
+
+            env_without_pw = {
+                k: v for k, v in os.environ.items() if k != "PLAYWRIGHT_BROWSERS_PATH"
+            }
+            env_without_pw["XDG_DATA_HOME"] = xdg_data
+            with patch.dict(os.environ, env_without_pw, clear=True), \
+                 patch.object(sys, "platform", "linux"):
+                self.assertEqual(
+                    _resolve_browsers_path(""),
+                    os.path.abspath(
+                        os.path.join(xdg_data, "duckduckgo-mcp-server", "browsers")
+                    ),
+                )
+
+    def test_is_patchright_chromium_installed_requires_marker_and_executable(self):
+        fake_spec = {
+            "revision": "1248",
+            "browser_version": "156.0.8078.4",
+            "package_dir": "/fake/patchright/driver/package",
+        }
+        with tempfile.TemporaryDirectory() as browsers_root:
+            with patch(
+                "duckduckgo_mcp_server.server._patchright_chromium_spec",
+                return_value=fake_spec,
+            ), patch.object(sys, "platform", "linux"), \
+               patch("duckduckgo_mcp_server.server.platform.machine", return_value="x86_64"):
+                installed, browser_dir, rev = _is_patchright_chromium_installed(browsers_root)
+                self.assertFalse(installed)
+                self.assertEqual(rev, "1248")
+                expected_dir = os.path.join(browsers_root, "chromium-1248")
+                self.assertEqual(browser_dir, expected_dir)
+                assert browser_dir is not None
+
+                exe_path = os.path.join(browser_dir, "chrome-linux64", "chrome")
+                os.makedirs(os.path.dirname(exe_path), exist_ok=True)
+                with open(exe_path, "wb") as fh:
+                    fh.write(b"#!/bin/sh\n")
+                os.chmod(exe_path, 0o700)
+                # Executable alone without INSTALLATION_COMPLETE is treated as incomplete.
+                self.assertFalse(_is_patchright_chromium_installed(browsers_root)[0])
+
+                marker_path = os.path.join(browser_dir, "INSTALLATION_COMPLETE")
+                with open(marker_path, "w", encoding="utf-8") as fh:
+                    fh.write("")
+                self.assertTrue(_is_patchright_chromium_installed(browsers_root)[0])
+
+                # Non-executable binary is rejected on POSIX.
+                os.chmod(exe_path, 0o644)
+                self.assertFalse(_is_patchright_chromium_installed(browsers_root)[0])
+
+    def test_browser_session_start_scopes_playwright_browsers_path_and_skip_gc(self):
+        with tempfile.TemporaryDirectory() as td:
+            browsers_dir = os.path.join(td, "persistent-browsers")
+            profile_dir = os.path.join(td, "profile")
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_profile_dir=profile_dir,
+                browser_data_dir=browsers_dir,
+                browser_query_gap_ms=0,
+            )
+            seen_env = {}
+            html = _make_spa_ddg_html([
+                {"title": "OK", "href": "https://ok.example", "snippet": "s"},
+            ])
+            session = FakeBrowserSession([_spa_response(html)])
+
+            async def recording_start():
+                seen_env["PLAYWRIGHT_BROWSERS_PATH"] = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+                seen_env["PLAYWRIGHT_SKIP_BROWSER_GC"] = os.environ.get("PLAYWRIGHT_SKIP_BROWSER_GC")
+                session.start_calls += 1
+
+            session.start = recording_start
+            prior_pw = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+            prior_gc = os.environ.get("PLAYWRIGHT_SKIP_BROWSER_GC")
+
+            with patch.object(searcher, "_make_browser_session", return_value=session):
+                results = asyncio.run(searcher.search("env test", DummyCtx()))
+
+            self.assertEqual(len(results), 1)
+            self.assertEqual(seen_env["PLAYWRIGHT_BROWSERS_PATH"], os.path.abspath(browsers_dir))
+            self.assertEqual(seen_env["PLAYWRIGHT_SKIP_BROWSER_GC"], "1")
+            self.assertEqual(os.environ.get("PLAYWRIGHT_BROWSERS_PATH"), prior_pw)
+            self.assertEqual(os.environ.get("PLAYWRIGHT_SKIP_BROWSER_GC"), prior_gc)
+
+    def test_browser_executable_path_wired_via_scrapling_env_and_validated(self):
+        with tempfile.TemporaryDirectory() as td:
+            profile_dir = os.path.join(td, "profile")
+            fake_chrome = os.path.join(td, "fake-chrome")
+            with open(fake_chrome, "wb") as fh:
+                fh.write(b"#!/bin/sh\n")
+            os.chmod(fake_chrome, 0o700)
+
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_profile_dir=profile_dir,
+                browser_executable_path=fake_chrome,
+            )
+            seen = {}
+
+            def fake_ctor(**kwargs):
+                seen["kwargs"] = kwargs
+                seen["env"] = os.environ.get("SCRAPLING_EXECUTABLE_PATH")
+                obj = MagicMock()
+                obj._browser_options = {}
+                return obj
+
+            prior = os.environ.get("SCRAPLING_EXECUTABLE_PATH")
+            with patch(
+                "scrapling.engines._browsers._stealth.AsyncStealthySession",
+                side_effect=fake_ctor,
+            ):
+                session = searcher._make_browser_session()
+
+            self.assertNotIn("executable_path", seen["kwargs"])
+            self.assertEqual(seen["env"], os.path.abspath(fake_chrome))
+            self.assertEqual(session._browser_options["executable_path"], os.path.abspath(fake_chrome))
+            self.assertEqual(os.environ.get("SCRAPLING_EXECUTABLE_PATH"), prior)
+
+            # Verify against the real Scrapling AsyncStealthySession class too so
+            # we know Scrapling itself keeps executable_path in _browser_options.
+            real_session = searcher._make_browser_session()
+            self.assertEqual(
+                real_session._browser_options.get("executable_path"),
+                os.path.abspath(fake_chrome),
+            )
+
+            # Missing executable fails fast with a clear SearchBackendError.
+            bad_searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_profile_dir=profile_dir,
+                browser_executable_path=os.path.join(td, "missing-chrome"),
+            )
+            with self.assertRaises(SearchBackendError) as ctx:
+                bad_searcher._make_browser_session()
+            self.assertIn("not found or not executable", str(ctx.exception))
+
+    def test_auto_install_heals_missing_browser_and_retries_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_profile_dir=os.path.join(td, "profile"),
+                browser_data_dir=os.path.join(td, "browsers"),
+                browser_query_gap_ms=0,
+                browser_auto_install=True,
+            )
+            broken = FakeBrowserSession()
+            broken.start = AsyncMock(
+                side_effect=RuntimeError(
+                    "Executable doesn't exist at /data/browsers/chromium-1248/chrome-linux64/chrome"
+                )
+            )
+            broken.close = AsyncMock()
+
+            html = _make_spa_ddg_html([
+                {"title": "Healed Result", "href": "https://healed.example", "snippet": "ok"},
+            ])
+            healed = FakeBrowserSession([_spa_response(html)])
+
+            with patch.object(searcher, "_make_browser_session", side_effect=[broken, healed]), \
+                 patch.object(searcher, "_run_patchright_install", new=AsyncMock()) as mock_install:
+                results = asyncio.run(searcher.search("heal me", DummyCtx()))
+
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].title, "Healed Result")
+            mock_install.assert_awaited_once_with(force=True)
+            broken.close.assert_awaited()
+            self.assertEqual(healed.start_calls, 1)
+
+    def test_auto_install_does_not_loop_if_retry_still_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_profile_dir=os.path.join(td, "profile"),
+                browser_data_dir=os.path.join(td, "browsers"),
+                browser_auto_install=True,
+            )
+            err = RuntimeError("Executable doesn't exist at /data/browsers/chromium-1248/chrome")
+            first = FakeBrowserSession()
+            first.start = AsyncMock(side_effect=err)
+            first.close = AsyncMock()
+            second = FakeBrowserSession()
+            second.start = AsyncMock(side_effect=err)
+            second.close = AsyncMock()
+
+            with patch.object(searcher, "_make_browser_session", side_effect=[first, second]), \
+                 patch.object(searcher, "_run_patchright_install", new=AsyncMock()) as mock_install:
+                with self.assertRaises(SearchBackendError):
+                    asyncio.run(searcher.search("still broken", DummyCtx()))
+
+            mock_install.assert_awaited_once_with(force=True)
+            self.assertEqual(first.close.await_count, 1)
+            self.assertEqual(second.close.await_count, 1)
+
+    def test_run_patchright_install_args_env_and_failure_cooldown(self):
+        with tempfile.TemporaryDirectory() as td:
+            browsers_dir = os.path.join(td, "browsers")
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_data_dir=browsers_dir,
+                browser_install_cooldown_s=120.0,
+            )
+
+            ok_proc = MagicMock()
+            ok_proc.returncode = 0
+            ok_proc.communicate = AsyncMock(return_value=(b"ok", b""))
+            exp_dir = os.path.join(browsers_dir, "chromium-1248")
+
+            with patch(
+                "asyncio.create_subprocess_exec", new=AsyncMock(return_value=ok_proc)
+            ) as mock_exec, patch(
+                "duckduckgo_mcp_server.server._is_patchright_chromium_installed",
+                side_effect=[(False, exp_dir, "1248"), (True, exp_dir, "1248")],
+            ):
+                ran = asyncio.run(searcher.ensure_browser_installed(force=False))
+
+            self.assertTrue(ran)
+            args = mock_exec.call_args.args
+            kwargs = mock_exec.call_args.kwargs
+            self.assertIn("install", args)
+            self.assertIn("chromium", args)
+            self.assertIn("--no-shell", args)
+            self.assertNotIn("--no-remove", args)
+            self.assertNotIn("--no-progress", args)
+            if sys.platform != "win32":
+                self.assertTrue(kwargs.get("start_new_session"))
+            self.assertEqual(kwargs["stdin"], asyncio.subprocess.DEVNULL)
+            self.assertEqual(kwargs["stdout"], asyncio.subprocess.PIPE)
+            self.assertEqual(kwargs["stderr"], asyncio.subprocess.PIPE)
+            self.assertEqual(kwargs["env"]["PLAYWRIGHT_BROWSERS_PATH"], os.path.abspath(browsers_dir))
+            self.assertEqual(kwargs["env"]["PLAYWRIGHT_SKIP_BROWSER_GC"], "1")
+            self.assertEqual(kwargs["env"]["PLAYWRIGHT_DOWNLOAD_NO_PROGRESS"], "1")
+
+            # A failed install surfaces stderr and arms the failure cooldown.
+            fail_proc = MagicMock()
+            fail_proc.returncode = 1
+            fail_proc.communicate = AsyncMock(return_value=(b"", b"network unreachable"))
+            with patch(
+                "asyncio.create_subprocess_exec", new=AsyncMock(return_value=fail_proc)
+            ) as mock_fail_exec:
+                with self.assertRaises(SearchBackendError) as first_err:
+                    asyncio.run(searcher.ensure_browser_installed(force=True))
+                self.assertIn("network unreachable", str(first_err.exception))
+                self.assertEqual(mock_fail_exec.await_count, 1)
+
+                # Immediate second call must fail fast on cooldown without spawning again.
+                with self.assertRaises(SearchBackendError) as cooldown_err:
+                    asyncio.run(searcher.ensure_browser_installed(force=True))
+                self.assertIn("recently failed", str(cooldown_err.exception))
+                self.assertEqual(mock_fail_exec.await_count, 1)
+
+    def test_cleanup_stale_profile_locks(self):
+        if sys.platform == "win32":
+            self.skipTest("Chromium SingletonLock symlinks are POSIX-only")
+        import socket as _socket
+
+        with tempfile.TemporaryDirectory() as profile_dir:
+            lock = os.path.join(profile_dir, "SingletonLock")
+            sock = os.path.join(profile_dir, "SingletonSocket")
+            cookie = os.path.join(profile_dir, "SingletonCookie")
+
+            # 1. Dead PID -> stale -> removed.
+            os.symlink(f"{_socket.gethostname()}-99999999", lock)
+            os.symlink("/tmp/dead-socket", sock)
+            os.symlink("1234567890", cookie)
+            self.assertTrue(_cleanup_stale_profile_locks(profile_dir))
+            self.assertFalse(os.path.lexists(lock))
+            self.assertFalse(os.path.lexists(sock))
+            self.assertFalse(os.path.lexists(cookie))
+
+            # 2. Different host -> stale -> removed.
+            os.symlink("other-host-1", lock)
+            self.assertTrue(_cleanup_stale_profile_locks(profile_dir))
+            self.assertFalse(os.path.lexists(lock))
+
+            # 3. Live PID that belongs to an active Chromium on this profile -> kept.
+            os.symlink(f"{_socket.gethostname()}-{os.getpid()}", lock)
+            with patch(
+                "duckduckgo_mcp_server.server._is_pid_running_chromium_for_profile",
+                return_value=True,
+            ):
+                self.assertFalse(_cleanup_stale_profile_locks(profile_dir))
+            self.assertTrue(os.path.lexists(lock))
+
+            # 4. Recycled PID (current python process does NOT use profile_dir) -> stale on Linux.
+            if os.path.isdir("/proc"):
+                self.assertTrue(_cleanup_stale_profile_locks(profile_dir))
+                self.assertFalse(os.path.lexists(lock))
+
+    def test_background_browser_ensure_and_aclose_cancels_inflight_install(self):
+        with tempfile.TemporaryDirectory() as td:
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_data_dir=os.path.join(td, "browsers"),
+                browser_auto_install=True,
+            )
+
+            async def run():
+                # Already installed -> no background task spawned.
+                with patch(
+                    "duckduckgo_mcp_server.server._is_patchright_chromium_installed",
+                    return_value=(True, os.path.join(td, "browsers", "chromium-1248"), "1248"),
+                ):
+                    self.assertIsNone(searcher.start_background_browser_ensure())
+
+                # Missing -> background task runs and aclose() cancels it cleanly.
+                started = asyncio.Event()
+                cancelled = {"hit": False}
+
+                async def slow_install(*, force=False):
+                    started.set()
+                    try:
+                        await asyncio.sleep(60)
+                    except asyncio.CancelledError:
+                        cancelled["hit"] = True
+                        raise
+
+                with patch(
+                    "duckduckgo_mcp_server.server._is_patchright_chromium_installed",
+                    return_value=(False, os.path.join(td, "browsers", "chromium-1248"), "1248"),
+                ), patch.object(searcher, "_run_patchright_install", side_effect=slow_install):
+                    task = searcher.start_background_browser_ensure()
+                    self.assertIsNotNone(task)
+                    await asyncio.wait_for(started.wait(), timeout=2.0)
+                    await asyncio.wait_for(searcher.aclose(), timeout=1.0)
+                    self.assertTrue(cancelled["hit"])
+                    self.assertIsNone(searcher._browser_install_task)
+
+            asyncio.run(run())
+
+    def test_missing_browser_signal_and_manual_command_helpers(self):
+        self.assertTrue(_is_missing_browser_error(RuntimeError("Executable doesn't exist at /x")))
+        self.assertTrue(_is_missing_browser_error(RuntimeError("Please run patchright install")))
+        self.assertFalse(_is_missing_browser_error(RuntimeError("Connection reset by peer")))
+        cmd = _manual_browser_install_command("/data/ddg browsers")
+        self.assertIn("PLAYWRIGHT_BROWSERS_PATH=", cmd)
+        self.assertIn("PLAYWRIGHT_SKIP_BROWSER_GC=1", cmd)
+        self.assertIn("-m patchright install chromium --no-shell", cmd)
+        self.assertIn(sys.executable, cmd)
+        self.assertNotIn("--no-remove", cmd)
+
+    def test_run_patchright_install_timeout_terminates_subprocess(self):
+        with tempfile.TemporaryDirectory() as td:
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_data_dir=os.path.join(td, "browsers"),
+                browser_install_timeout_s=10.0,
+            )
+            searcher.browser_install_timeout_s = 0.05
+
+            hanging_proc = MagicMock()
+            hanging_proc.returncode = None
+            hanging_proc.terminate = MagicMock()
+            hanging_proc.kill = MagicMock()
+            hanging_proc.wait = AsyncMock(return_value=-15)
+
+            async def hang():
+                await asyncio.sleep(5)
+                return b"", b""
+
+            hanging_proc.communicate = hang
+
+            with patch(
+                "asyncio.create_subprocess_exec", new=AsyncMock(return_value=hanging_proc)
+            ):
+                with self.assertRaises(SearchBackendError) as ctx:
+                    asyncio.run(searcher.ensure_browser_installed(force=True))
+
+            self.assertIn("Timed out", str(ctx.exception))
+            hanging_proc.terminate.assert_called_once()
+
+    def test_custom_executable_path_skips_auto_install(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_chrome = os.path.join(td, "fake-chrome")
+            with open(fake_chrome, "wb") as fh:
+                fh.write(b"#!/bin/sh\n")
+            os.chmod(fake_chrome, 0o700)
+
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_profile_dir=os.path.join(td, "profile"),
+                browser_executable_path=fake_chrome,
+                browser_auto_install=True,
+            )
+            broken = FakeBrowserSession()
+            broken.start = AsyncMock(
+                side_effect=RuntimeError("Executable doesn't exist at /gone/chrome")
+            )
+            broken.close = AsyncMock()
+
+            with patch.object(searcher, "_make_browser_session", return_value=broken), \
+                 patch.object(searcher, "_run_patchright_install", new=AsyncMock()) as mock_install:
+                with self.assertRaises(SearchBackendError):
+                    asyncio.run(searcher.search("custom exe", DummyCtx()))
+
+            mock_install.assert_not_awaited()
+            self.assertFalse(asyncio.run(searcher.ensure_browser_installed(force=True)))
+
+    def test_caller_cancellation_does_not_abort_detached_install(self):
+        with tempfile.TemporaryDirectory() as td:
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_profile_dir=os.path.join(td, "profile"),
+                browser_data_dir=os.path.join(td, "browsers"),
+                browser_query_gap_ms=0,
+                browser_auto_install=True,
+            )
+            html = _make_spa_ddg_html([
+                {"title": "Ready", "href": "https://ready.example", "snippet": "ok"},
+            ])
+            session = FakeBrowserSession([_spa_response(html)])
+
+            async def run():
+                install_started = asyncio.Event()
+                allow_finish = asyncio.Event()
+                install_calls = 0
+                install_cancelled = False
+
+                async def slow_install(*, force=False):
+                    nonlocal install_calls, install_cancelled
+                    install_calls += 1
+                    install_started.set()
+                    try:
+                        await allow_finish.wait()
+                    except asyncio.CancelledError:
+                        install_cancelled = True
+                        raise
+
+                exp_dir = os.path.join(td, "browsers", "chromium-1248")
+                with patch(
+                    "duckduckgo_mcp_server.server._is_patchright_chromium_installed",
+                    return_value=(False, exp_dir, "1248"),
+                ), patch.object(
+                    searcher, "_run_patchright_install", side_effect=slow_install
+                ), patch.object(
+                    searcher, "_make_browser_session", return_value=session
+                ):
+                    bg_task = searcher.start_background_browser_ensure()
+                    self.assertIsNotNone(bg_task)
+                    assert bg_task is not None
+                    await asyncio.wait_for(install_started.wait(), timeout=2.0)
+
+                    caller1 = asyncio.create_task(searcher.search("q1", DummyCtx()))
+                    await asyncio.sleep(0.02)
+                    caller1.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await caller1
+
+                    # Caller cancellation must NOT cancel the detached install task.
+                    self.assertFalse(bg_task.cancelled())
+                    self.assertFalse(install_cancelled)
+
+                    allow_finish.set()
+                    await asyncio.wait_for(bg_task, timeout=2.0)
+
+                    # Subsequent search uses the completed install immediately.
+                    results = await searcher.search("q2", DummyCtx())
+                    self.assertEqual(len(results), 1)
+                    self.assertEqual(results[0].title, "Ready")
+                    self.assertEqual(install_calls, 1)
+
+            asyncio.run(run())
+
+    def test_ensure_escalates_force_when_marker_exists_and_verifies_post_install(self):
+        fake_spec = {
+            "revision": "1248",
+            "browser_version": "156.0.8078.4",
+            "package_dir": "/fake/patchright/driver/package",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            browsers_dir = os.path.join(td, "browsers")
+            rev_dir = os.path.join(browsers_dir, "chromium-1248")
+            os.makedirs(rev_dir, exist_ok=True)
+            # INSTALLATION_COMPLETE present, but chrome binary is missing!
+            with open(os.path.join(rev_dir, "INSTALLATION_COMPLETE"), "w", encoding="utf-8") as fh:
+                fh.write("")
+
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_data_dir=browsers_dir,
+            )
+            with patch(
+                "duckduckgo_mcp_server.server._patchright_chromium_spec",
+                return_value=fake_spec,
+            ), patch.object(
+                searcher, "_run_patchright_install", new=AsyncMock()
+            ) as mock_run:
+                ran = asyncio.run(searcher.ensure_browser_installed(force=False))
+
+            self.assertTrue(ran)
+            mock_run.assert_awaited_once_with(force=True)
+
+            # Subprocess exits 0 without creating chrome -> must fail verification.
+            ok_proc = MagicMock()
+            ok_proc.returncode = 0
+            ok_proc.communicate = AsyncMock(return_value=(b"", b""))
+            with patch(
+                "duckduckgo_mcp_server.server._patchright_chromium_spec",
+                return_value=fake_spec,
+            ), patch(
+                "asyncio.create_subprocess_exec", new=AsyncMock(return_value=ok_proc)
+            ):
+                with self.assertRaises(SearchBackendError) as ctx:
+                    asyncio.run(searcher.ensure_browser_installed(force=True))
+            self.assertIn("still missing or incomplete", str(ctx.exception))
+
+    def test_terminate_subprocess_uses_process_group_sigkill_fallback_and_cancel(self):
+        if sys.platform == "win32":
+            self.skipTest("POSIX process groups only")
+        import signal as _signal
+
+        async def run():
+            # 1. SIGTERM wait times out -> escalates to SIGKILL via os.killpg.
+            stubborn = MagicMock()
+            stubborn.returncode = None
+            stubborn.pid = 424242
+            wait_calls = {"n": 0}
+
+            async def stubborn_wait():
+                wait_calls["n"] += 1
+                if wait_calls["n"] == 1:
+                    await asyncio.sleep(5)
+                stubborn.returncode = -9
+                return -9
+
+            stubborn.wait = stubborn_wait
+            signals_sent = []
+
+            def record_killpg(pid, sig):
+                signals_sent.append((pid, sig))
+
+            orig_wait_for = asyncio.wait_for
+
+            async def fast_wait_for(coro, timeout):
+                if wait_calls["n"] == 0:
+                    return await orig_wait_for(coro, timeout=0.02)
+                return await orig_wait_for(coro, timeout=timeout)
+
+            with patch("os.killpg", side_effect=record_killpg), \
+                 patch("duckduckgo_mcp_server.server.asyncio.wait_for", side_effect=fast_wait_for):
+                await _terminate_subprocess(stubborn)
+
+            self.assertEqual(
+                signals_sent,
+                [(424242, _signal.SIGTERM), (424242, _signal.SIGKILL)],
+            )
+
+            # 2. Cancelling _run_patchright_install terminates the subprocess and re-raises.
+            with tempfile.TemporaryDirectory() as td:
+                searcher = DuckDuckGoSearcher(
+                    backend="browser",
+                    browser_data_dir=os.path.join(td, "browsers"),
+                )
+                hang_proc = MagicMock()
+                hang_proc.returncode = None
+                hang_proc.pid = 515151
+                started = asyncio.Event()
+
+                async def hang_comm():
+                    started.set()
+                    await asyncio.sleep(30)
+                    return b"", b""
+
+                hang_proc.communicate = hang_comm
+                term_mock = AsyncMock()
+                with patch(
+                    "asyncio.create_subprocess_exec",
+                    new=AsyncMock(return_value=hang_proc),
+                ), patch(
+                    "duckduckgo_mcp_server.server._terminate_subprocess",
+                    new=term_mock,
+                ):
+                    task = asyncio.create_task(searcher._run_patchright_install(force=True))
+                    await asyncio.wait_for(started.wait(), timeout=2.0)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                term_mock.assert_awaited_once_with(hang_proc)
+
+        asyncio.run(run())
+
+    def test_run_patchright_install_retries_without_no_shell_on_unknown_option(self):
+        with tempfile.TemporaryDirectory() as td:
+            browsers_dir = os.path.join(td, "browsers")
+            exp_dir = os.path.join(browsers_dir, "chromium-1248")
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_data_dir=browsers_dir,
+            )
+            bad_opt_proc = MagicMock()
+            bad_opt_proc.returncode = 1
+            bad_opt_proc.communicate = AsyncMock(
+                return_value=(b"", b"error: unknown option '--no-shell'")
+            )
+            ok_proc = MagicMock()
+            ok_proc.returncode = 0
+            ok_proc.communicate = AsyncMock(return_value=(b"installed", b""))
+
+            with patch(
+                "asyncio.create_subprocess_exec",
+                new=AsyncMock(side_effect=[bad_opt_proc, ok_proc]),
+            ) as mock_exec, patch(
+                "duckduckgo_mcp_server.server._is_patchright_chromium_installed",
+                side_effect=[(False, exp_dir, "1248"), (True, exp_dir, "1248")],
+            ):
+                ran = asyncio.run(searcher.ensure_browser_installed(force=False))
+
+            self.assertTrue(ran)
+            self.assertEqual(mock_exec.await_count, 2)
+            self.assertIn("--no-shell", mock_exec.await_args_list[0].args)
+            self.assertNotIn("--no-shell", mock_exec.await_args_list[1].args)
+
+    def test_get_browser_session_preflights_scrapling_session_and_heals_corrupt_binary(self):
+        class ScraplingLikeSession(FakeBrowserSession):
+            pass
+
+        ScraplingLikeSession.__module__ = "scrapling.engines._browsers._stealth"
+
+        with tempfile.TemporaryDirectory() as td:
+            browsers_dir = os.path.join(td, "browsers")
+            exp_dir = os.path.join(browsers_dir, "chromium-1248")
+            searcher = DuckDuckGoSearcher(
+                backend="browser",
+                browser_profile_dir=os.path.join(td, "profile"),
+                browser_data_dir=browsers_dir,
+                browser_auto_install=True,
+            )
+            # Case A: Preflight detects missing Chromium BEFORE session.start().
+            events = []
+            sess_a = ScraplingLikeSession()
+
+            async def start_a():
+                events.append("start")
+
+            sess_a.start = start_a
+
+            async def preflight_install(*, force=False):
+                events.append(f"install:{force}")
+
+            with patch.object(searcher, "_make_browser_session", return_value=sess_a), \
+                 patch(
+                     "duckduckgo_mcp_server.server._is_patchright_chromium_installed",
+                     return_value=(False, exp_dir, "1248"),
+                 ), patch.object(
+                     searcher, "_await_browser_install", side_effect=preflight_install
+                 ):
+                got = asyncio.run(searcher._get_browser_session())
+
+            self.assertIs(got, sess_a)
+            self.assertEqual(events, ["install:False", "start"])
+
+            # Case B: Corrupt binary fails start() with non-missing-string error (ENOEXEC);
+            # reactive catch sees _is_patchright_chromium_installed() == False and heals.
+            searcher._browser_session = None
+            broken_b = ScraplingLikeSession()
+            broken_b.start = AsyncMock(side_effect=OSError("Exec format error"))
+            broken_b.close = AsyncMock()
+            healed_b = ScraplingLikeSession()
+
+            with patch.object(
+                searcher, "_make_browser_session", side_effect=[broken_b, healed_b]
+            ), patch(
+                "duckduckgo_mcp_server.server._is_patchright_chromium_installed",
+                side_effect=[(True, exp_dir, "1248"), (False, exp_dir, "1248")],
+            ), patch.object(
+                searcher, "_await_browser_install", new=AsyncMock()
+            ) as mock_heal:
+                got_b = asyncio.run(searcher._get_browser_session())
+
+            self.assertIs(got_b, healed_b)
+            mock_heal.assert_awaited_once_with(force=True)
+            broken_b.close.assert_awaited_once()
+
+    def test_custom_executable_hints_scrapling_env_and_real_patchright_spec(self):
+        searcher_custom = DuckDuckGoSearcher(
+            backend="browser",
+            browser_executable_path="/opt/custom/chrome",
+        )
+        msg_custom = searcher_custom._browser_failure_message(
+            RuntimeError("Executable doesn't exist at /opt/custom/chrome")
+        )
+        self.assertNotIn("patchright install", msg_custom)
+        self.assertIn("DDG_BROWSER_EXECUTABLE_PATH", msg_custom)
+        self.assertIn("/opt/custom/chrome", msg_custom)
+
+        # SCRAPLING_EXECUTABLE_PATH alone also counts as a custom executable.
+        with patch.dict(
+            os.environ, {"SCRAPLING_EXECUTABLE_PATH": "/usr/bin/chromium"}, clear=False
+        ):
+            searcher_env = DuckDuckGoSearcher(backend="browser")
+            self.assertTrue(searcher_env._uses_custom_browser_executable())
+            self.assertFalse(asyncio.run(searcher_env.ensure_browser_installed(force=True)))
+            msg_env = searcher_env._browser_failure_message(
+                RuntimeError("Executable doesn't exist at /usr/bin/chromium")
+            )
+            self.assertNotIn("patchright install", msg_env)
+            self.assertIn("/usr/bin/chromium", msg_env)
+
+        # Smoke test _patchright_chromium_spec against the real installed patchright.
+        spec = _patchright_chromium_spec()
+        self.assertIsNotNone(spec)
+        assert spec is not None
+        self.assertTrue(spec["revision"].isdigit())
+        self.assertTrue(os.path.isdir(spec["package_dir"]))
+
+    def test_mcp_lifespan_closes_on_stdio_and_skips_during_http_lifespan(self):
+        async def run():
+            close_mock = AsyncMock()
+            with patch.object(duckduckgo_mcp_server.server.searcher, "aclose", new=close_mock):
+                # Single stdio / direct Client lifespan closes on exit.
+                async with _mcp_lifespan(None):
+                    close_mock.assert_not_awaited()
+                self.assertEqual(close_mock.await_count, 1)
+
+                # Nested direct clients only close on the outermost exit.
+                async with _mcp_lifespan(None):
+                    async with _mcp_lifespan(None):
+                        pass
+                    self.assertEqual(close_mock.await_count, 1)
+                self.assertEqual(close_mock.await_count, 2)
+
+                # While HTTP Starlette lifespan owns the server, per-connection
+                # MCP lifespan exit (e.g. SSE disconnect) does not close searcher.
+                with patch.object(duckduckgo_mcp_server.server, "_http_lifespan_active", True):
+                    async with _mcp_lifespan(None):
+                        pass
+                self.assertEqual(close_mock.await_count, 2)
+
+        asyncio.run(run())
+
+    def test_browser_env_lock_serializes_concurrent_session_starts(self):
+        with tempfile.TemporaryDirectory() as td:
+            dir_a = os.path.join(td, "browsers-a")
+            dir_b = os.path.join(td, "browsers-b")
+            s_a = DuckDuckGoSearcher(
+                backend="browser",
+                browser_profile_dir=os.path.join(td, "prof-a"),
+                browser_data_dir=dir_a,
+            )
+            s_b = DuckDuckGoSearcher(
+                backend="browser",
+                browser_profile_dir=os.path.join(td, "prof-b"),
+                browser_data_dir=dir_b,
+            )
+            observations: list[tuple[str, str | None, str | None]] = []
+
+            def make_sess(label: str):
+                sess = FakeBrowserSession()
+
+                async def slow_start():
+                    before = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+                    await asyncio.sleep(0.03)
+                    after = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+                    observations.append((label, before, after))
+
+                sess.start = slow_start
+                return sess
+
+            async def run():
+                await asyncio.gather(
+                    s_a._start_browser_session(make_sess("a")),
+                    s_b._start_browser_session(make_sess("b")),
+                )
+
+            asyncio.run(run())
+            obs_map = {label: (before, after) for label, before, after in observations}
+            self.assertEqual(obs_map["a"], (os.path.abspath(dir_a), os.path.abspath(dir_a)))
+            self.assertEqual(obs_map["b"], (os.path.abspath(dir_b), os.path.abspath(dir_b)))
+
+    def test_profile_lock_unicode_pid_cmdline_matching_and_tilde_xdg_paths(self):
+        # 1. Tilde expansion in XDG_DATA_HOME / XDG_STATE_HOME.
+        with patch.dict(
+            os.environ,
+            {"XDG_DATA_HOME": "~/custom-xdg-data", "XDG_STATE_HOME": "~/custom-xdg-state"},
+            clear=False,
+        ), patch.object(sys, "platform", "linux"):
+            data_dir = _default_browser_data_dir()
+            prof_dir = _default_browser_profile_dir()
+        home = os.path.expanduser("~")
+        self.assertEqual(
+            data_dir, os.path.join(home, "custom-xdg-data", "duckduckgo-mcp-server", "browsers")
+        )
+        self.assertEqual(
+            prof_dir,
+            os.path.join(home, "custom-xdg-state", "duckduckgo-mcp-server", "browser-profile"),
+        )
+
+        # 2. Exact --user-data-dir matching in /proc/<pid>/cmdline (no prefix false-positive).
+        if os.path.isdir("/proc"):
+            import io
+
+            def _open_cmdline(payload: bytes):
+                return lambda path, mode="r", *a, **kw: io.BytesIO(payload)
+
+            with patch("builtins.open", side_effect=_open_cmdline(b"chrome\x00--user-data-dir=/tmp/prof-2\x00")):
+                self.assertFalse(_is_pid_running_chromium_for_profile(1234, "/tmp/prof"))
+            with patch("builtins.open", side_effect=_open_cmdline(b"chrome\x00--user-data-dir=/tmp/prof\x00")):
+                self.assertTrue(_is_pid_running_chromium_for_profile(1234, "/tmp/prof"))
+            with patch("builtins.open", side_effect=_open_cmdline(b"chrome\x00--user-data-dir\x00/tmp/prof\x00")):
+                self.assertTrue(_is_pid_running_chromium_for_profile(1234, "/tmp/prof"))
+            with patch("builtins.open", side_effect=_open_cmdline(b"")):
+                self.assertFalse(_is_pid_running_chromium_for_profile(1234, "/tmp/prof"))
+
+        # 3. Unicode digit in SingletonLock target is treated as stale without crashing.
+        if sys.platform != "win32":
+            import socket as _socket
+
+            with tempfile.TemporaryDirectory() as profile_dir:
+                lock = os.path.join(profile_dir, "SingletonLock")
+                os.symlink(f"{_socket.gethostname()}-²", lock)
+                self.assertTrue(_cleanup_stale_profile_locks(profile_dir))
+                self.assertFalse(os.path.lexists(lock))
+
+    def test_prune_obsolete_chromium_dirs_and_ownership_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            keep = os.path.join(td, "chromium-1248")
+            old1 = os.path.join(td, "chromium-1200")
+            old2 = os.path.join(td, "chromium-1187")
+            ffmpeg = os.path.join(td, "ffmpeg-1013")
+            other = os.path.join(td, "custom-folder")
+            for p in (keep, old1, old2, ffmpeg, other):
+                os.makedirs(p, exist_ok=True)
+            symlink_old = os.path.join(td, "chromium-999")
+            if sys.platform != "win32":
+                os.symlink(other, symlink_old)
+
+            removed = _prune_obsolete_chromium_dirs(td, "1248")
+            self.assertEqual(sorted(removed), ["chromium-1187", "chromium-1200"])
+            self.assertTrue(os.path.isdir(keep))
+            self.assertFalse(os.path.exists(old1))
+            self.assertFalse(os.path.exists(old2))
+            self.assertTrue(os.path.isdir(ffmpeg))
+            self.assertTrue(os.path.isdir(other))
+            if sys.platform != "win32":
+                self.assertTrue(os.path.islink(symlink_old))
+
+            # Explicit browser_data_dir -> _owns_browser_data_dir is False (never prunes).
+            explicit_old = os.path.join(td, "chromium-1100")
+            os.makedirs(explicit_old, exist_ok=True)
+            explicit_searcher = DuckDuckGoSearcher(backend="browser", browser_data_dir=td)
+            self.assertFalse(explicit_searcher._owns_browser_data_dir)
+
+            ok_proc = MagicMock()
+            ok_proc.returncode = 0
+            ok_proc.communicate = AsyncMock(return_value=(b"", b""))
+            with patch(
+                "asyncio.create_subprocess_exec", new=AsyncMock(return_value=ok_proc)
+            ), patch(
+                "duckduckgo_mcp_server.server._is_patchright_chromium_installed",
+                return_value=(True, keep, "1248"),
+            ):
+                asyncio.run(explicit_searcher._run_patchright_install(force=True))
+            self.assertTrue(os.path.isdir(explicit_old))
+
+            # Default XDG_DATA_HOME dir -> _owns_browser_data_dir is True (prunes old revisions).
+            xdg_root = os.path.join(td, "xdg-data")
+            env_clean = {
+                k: v for k, v in os.environ.items() if k != "PLAYWRIGHT_BROWSERS_PATH"
+            }
+            env_clean["XDG_DATA_HOME"] = xdg_root
+            with patch.dict(os.environ, env_clean, clear=True), \
+                 patch.object(sys, "platform", "linux"):
+                owned_searcher = DuckDuckGoSearcher(backend="browser")
+            self.assertTrue(owned_searcher._owns_browser_data_dir)
+            owned_keep = os.path.join(owned_searcher.browser_data_dir, "chromium-1248")
+            owned_old = os.path.join(owned_searcher.browser_data_dir, "chromium-1100")
+            os.makedirs(owned_keep, exist_ok=True)
+            os.makedirs(owned_old, exist_ok=True)
+            with patch(
+                "asyncio.create_subprocess_exec", new=AsyncMock(return_value=ok_proc)
+            ), patch(
+                "duckduckgo_mcp_server.server._is_patchright_chromium_installed",
+                return_value=(True, owned_keep, "1248"),
+            ):
+                asyncio.run(owned_searcher._run_patchright_install(force=True))
+            self.assertTrue(os.path.isdir(owned_keep))
+            self.assertFalse(os.path.exists(owned_old))
 
 
 class TestSpaParsingAndChallengeDetection(unittest.TestCase):
@@ -2135,6 +3054,11 @@ class TestMainCliArgs(unittest.TestCase):
              patch("uvicorn.run") as mock_uvicorn_run, \
              patch.object(
                  duckduckgo_mcp_server.server.searcher,
+                 "start_background_browser_ensure",
+                 return_value=None,
+             ) as mock_bg_ensure, \
+             patch.object(
+                 duckduckgo_mcp_server.server.searcher,
                  "aclose",
                  new=AsyncMock(),
              ) as mock_aclose:
@@ -2150,6 +3074,7 @@ class TestMainCliArgs(unittest.TestCase):
             asyncio.run(run())
 
         self.assertEqual(events, ["enter", "body", "exit"])
+        mock_bg_ensure.assert_called_once()
         mock_aclose.assert_awaited_once()
 
     def test_main_stdio_rejects_host_port(self):

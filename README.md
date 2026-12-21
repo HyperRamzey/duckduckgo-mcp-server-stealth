@@ -93,6 +93,11 @@ Add the following configuration:
 - `DDG_RATE_LIMIT_STRATEGY`: `sliding` (default, historical 60s window) or `token_bucket` (burst, then smooth).
 - `DDG_SEARCH_RPM`: Search requests per minute (default: `30`).
 - `DDG_REF_URL_THRESHOLD`: Search-result URLs longer than this many characters are replaced with short `ref://<id>` tokens (default: `120`). Set `0` to always show full URLs. Also `--ref-url-threshold`.
+- `DDG_BROWSERS_PATH`: Persistent directory for Patchright's Chromium binary. Falls back to `PLAYWRIGHT_BROWSERS_PATH` if set, or `$XDG_DATA_HOME/duckduckgo-mcp-server/browsers` (`~/.local/share/duckduckgo-mcp-server/browsers` on Linux) so cache wipes (`~/.cache`) and other Playwright installations' browser garbage collection cannot delete it.
+- `DDG_BROWSER_AUTO_INSTALL`: Automatically download/repair Patchright Chromium (`--no-shell`, `PLAYWRIGHT_SKIP_BROWSER_GC=1`) into `DDG_BROWSERS_PATH` if missing or incomplete (`1` default, `0` disables). Obsolete `chromium-*` revisions inside the default data dir are pruned after a verified upgrade.
+- `DDG_BROWSER_INSTALL_TIMEOUT_S`: Timeout in seconds for automatic Chromium installation (default: `300`).
+- `DDG_BROWSER_PROFILE_DIR`: Persistent Chromium user data directory (default: `$XDG_STATE_HOME/duckduckgo-mcp-server/browser-profile`).
+- `DDG_BROWSER_EXECUTABLE_PATH`: Optional explicit path to a Chromium-compatible executable (skips managed browser auto-install).
 
 3. Restart Claude Desktop
 
@@ -177,7 +182,7 @@ pip install "duckduckgo-mcp-server-stealth[curl]"
 
 #### Search backend
 
-The `search` tool defaults to **`browser`**: it drives a real stealth Chromium instance (scrapling `StealthyFetcher`) so the request carries a genuine Chrome TLS/JA3 fingerprint and JavaScript environment, passing DuckDuckGo's bot detection reliably. The upstream backends are also available: `auto` (httpx first, curl on block), `curl` (TLS impersonation), and `httpx` (legacy, frequently blocked).
+The `search` tool defaults to **`browser`**: it drives a real stealth Chromium instance (scrapling `StealthyFetcher`) so the request carries a genuine Chrome TLS/JA3 fingerprint and JavaScript environment, passing DuckDuckGo's bot detection reliably. By default on Linux, Chromium is stored in `$XDG_DATA_HOME/duckduckgo-mcp-server/browsers` (`~/.local/share/duckduckgo-mcp-server/browsers`) instead of `~/.cache/ms-playwright`, with Playwright browser GC disabled (`PLAYWRIGHT_SKIP_BROWSER_GC=1`) and automatic self-healing installation if the binary is missing, incomplete, or upgraded. The upstream backends are also available: `auto` (httpx first, curl on block), `curl` (TLS impersonation), and `httpx` (legacy, frequently blocked).
 
 Configure the search backend with the `--search-backend` CLI flag or the `DDG_SEARCH_BACKEND` environment variable (`browser` (default) / `auto` / `curl` / `httpx`):
 
